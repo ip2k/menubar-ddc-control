@@ -20,6 +20,25 @@ import Testing
         #expect(ProArtProfile(identity: identity)?.scalerVersion(reading) == nil)
     }
 
+    @Test func physicalDisplayMatchMustBeUnambiguous() {
+        let a = identity
+        var b = a
+        b.serial += 1
+        #expect(DisplayDirectory.serviceIndex(for: a, screens: [a, a], services: [a, a]) == nil)
+        #expect(DisplayDirectory.serviceIndex(for: a, screens: [a, b], services: [a, a]) == nil)
+        #expect(DisplayDirectory.serviceIndex(for: a, screens: [a, b], services: [b, a]) == 1)
+        #expect(DisplayDirectory.serviceIndex(for: a, screens: [a], services: [b]) == 0)
+    }
+
+    @Test func powerRestoreRequiresAnAdvertisedState() throws {
+        let code = VCPCode(0xd6)
+        for list in ["D6", "D6(05 FF)"] {
+            let profile = try #require(ProArtProfile(identity: identity, capabilities: Capabilities(parsing: "(vcp(\(list)))")))
+            #expect(profile.choices(code) == [])
+            #expect(!profile.accepts(code, value: 5, reading: .init(current: 1, maximum: 5)))
+        }
+    }
+
     @Test func knownTargetsAndCommandsOnly() throws {
         let profile = try #require(ProArtProfile(identity: identity, capabilities: capabilities))
         #expect(ProArtProfile(identity: .init(vendor: 0, model: 1, serial: 1, name: "PA32QCV")) == nil)

@@ -74,9 +74,9 @@ public struct ProArtProfile: Sendable {
     public func choices(_ code: VCPCode) -> [Int]? {
         if code.rawValue == 0x72 { return [0x5000, 0x6400, 0x7800, 0x8c00, 0xa000] }
         if isPacked(code) || mask(for: code) != nil || [.brightness, .contrast, .sharpness].contains(code) { return nil }
-        guard let advertised = caps?.vcp[code], !advertised.isEmpty else { return nil }
-        // D6=05 is a write-only power-off command, never a state to replay.
-        let options = advertised.filter { code.rawValue != 0xd6 || $0 != 5 }
+        // A bare D6 advertisement supplies no restorable power states.
+        if code.rawValue == 0xd6 { return (caps?.vcp[code] ?? []).filter { (1...4).contains($0) }.map(Int.init) }
+        guard let options = caps?.vcp[code], !options.isEmpty else { return nil }
         if code == preset {
             let bases = options.map { Int($0) << 8 }
             return (bases + Self.presetVariants.filter { bases.contains($0 & 0xff00) }).sorted()
