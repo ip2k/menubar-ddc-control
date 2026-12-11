@@ -212,6 +212,27 @@ final class DisplayModel: Identifiable {
     /// User-preset values saved just before switching away from it, so they can be put back.
     @ObservationIgnored private var userPresetState: DisplayState?
 
+    func setField(_ code: VCPCode, mask: Int, bits: Int) {
+        guard canWrite, let profile = proArt, let ddc = display.ddc else { return }
+        isBusy = true
+        Task {
+            defer { isBusy = false }
+            do {
+                let observed = try await Task.detached {
+                    try ddc.editField(code, mask: mask, bits: bits, profile: profile)
+                }.value
+                guard display.ddc === ddc else { return }
+                readings[code] = observed
+                editedAt[code] = .now
+                message = observed.current & mask == bits ? nil : .problem("The monitor kept a different value for \(profile.name(code)).")
+            } catch {
+                guard display.ddc === ddc else { return }
+                readings[code] = nil
+                message = .problem("Couldn’t verify \(profile.name(code)). Refresh to read it again.")
+            }
+        }
+    }
+
     func set(_ code: VCPCode, _ value: Int) {
         guard canWrite, !ignoredCodes.contains(code), let ddc = display.ddc else { return }
         if proArt == nil, code == .colorPreset, selectPreset(UInt8(clamping: value)) { return }

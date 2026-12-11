@@ -39,6 +39,16 @@ import Testing
         }
     }
 
+    @Test func fieldEditsPreserveCompanionBitsFromTheLiveRead() throws {
+        let profile = try #require(ProArtProfile(identity: identity, capabilities: capabilities))
+        let flags = VCPReading(current: 0x1004, maximum: 0x1900)
+        #expect(profile.fieldValue(VCPCode(0xfd), mask: 0x0800, bits: 0x0800, reading: flags) == 0x1804)
+        #expect(profile.fieldValue(VCPCode(0xfd), mask: 0x2000, bits: 0, reading: flags) == nil)
+        let pair = VCPReading(current: 0x1511, maximum: 0xffff)
+        #expect(profile.fieldValue(VCPCode(0xf5), mask: 0xff, bits: 0x0f, reading: pair) == 0x150f)
+        #expect(profile.fieldValue(VCPCode(0xf5), mask: 0xffff, bits: 0, reading: pair) == nil)
+    }
+
     @Test func knownTargetsAndCommandsOnly() throws {
         let profile = try #require(ProArtProfile(identity: identity, capabilities: capabilities))
         #expect(ProArtProfile(identity: .init(vendor: 0, model: 1, serial: 1, name: "PA32QCV")) == nil)

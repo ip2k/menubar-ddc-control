@@ -116,6 +116,17 @@ public struct ProArtProfile: Sendable {
         return (reading.current & ~editable) | (wanted & editable)
     }
 
+    func fieldValue(_ code: VCPCode, mask: Int, bits: Int, reading: VCPReading) -> Int? {
+        if let flags = self.mask(for: code) {
+            guard mask > 0, mask.nonzeroBitCount == 1, flags & reading.maximum & mask == mask else { return nil }
+        } else {
+            guard isPacked(code), mask == 0xff || mask == 0xff00 else { return nil }
+        }
+        guard bits & ~mask == 0 else { return nil }
+        let value = (reading.current & ~mask) | bits
+        return accepts(code, value: value, reading: reading) ? value : nil
+    }
+
     public func accepts(_ code: VCPCode, value: Int, reading: VCPReading) -> Bool {
         guard settings.contains(code), UInt16(exactly: value) != nil else { return false }
         if let mask = mask(for: code) {

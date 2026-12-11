@@ -25,8 +25,7 @@ struct ProArtSettings: View {
                             (0..<16).map { (1 << $0, String(format: "Feature flag 0x%04X", 1 << $0)) }
                         ForEach(bits.filter { $0.0 & mask & reading.maximum != 0 }, id: \.0) { bit, name in
                             Toggle(name, isOn: Binding(get: { reading.current & bit != 0 }, set: { enabled in
-                                let current = model.value(code)
-                                model.set(code, enabled ? current | bit : current & ~bit)
+                                model.setField(code, mask: bit, bits: enabled ? bit : 0)
                             }))
                         }
                     } else if profile.isPacked(code) {
@@ -68,8 +67,7 @@ private struct PackedSetting: View {
                 let allowed = advertised.isEmpty ? Array(0...maximum) : advertised
                 let options = Array(Set(allowed + [current])).sorted()
                 Picker(shift == 8 ? "High byte" : "Low byte", selection: Binding(get: { current }, set: {
-                    let other = model.value(code) & ~(255 << shift)
-                    model.set(code, other | ($0 << shift))
+                    model.setField(code, mask: 255 << shift, bits: $0 << shift)
                 })) {
                     ForEach(options, id: \.self) { Text(String(format: "0x%02X", $0)).tag($0) }
                 }
