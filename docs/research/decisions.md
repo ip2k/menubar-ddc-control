@@ -33,10 +33,9 @@ every value back. A "first seen" copy is kept for good. This followed incident 1
 **Name: Menubar DDC Control.** "Xeneon Control" used CORSAIR's mark as the product name; the app names
 the monitor it works with ("built for the CORSAIR XENEON EDGE") and says it is not affiliated.
 
-**Ad-hoc signed, not notarized.** The owner's choice: notarizing with a Developer ID would put a legal
-name in the signature and need Apple credentials in CI. The README documents opening it the first time.
+**Developer ID distribution (0.4.1).** On December 11, 2026 the owner approved the personal Developer ID for public releases. CI builds the binaries, the release Mac signs them and submits them to Apple, and a fresh CI runner verifies the signed artifact before publication. The signing key and notarization credentials stay in the Mac’s Keychain. Releases through 0.4.0 used ad-hoc signatures.
 
-**Releases from CI on a tag; Homebrew tap in the same repo.** The official `homebrew/cask` needs
+**Releases from CI; Homebrew tap in the same repo.** The official `homebrew/cask` needs
 notability and (as understood) notarized apps. A same-repo tap is bumped by the release workflow with
 the built-in token, so no personal token goes into secrets. Users must `brew trust` the tap.
 

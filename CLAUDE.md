@@ -34,13 +34,10 @@ Session scratch files are lost to temp cleanups; anything worth keeping goes in 
 - `swift test`: unit tests (no hardware needed).
 - `./scripts/build-app.sh [--install]`: builds `build/Menubar DDC Control.app` (arm64, ad-hoc signed),
   stamps version/commit/dirty flag/build date into Info.plist (`VERSION=x.y.z` overrides the version),
-  and with `--install` copies it to `~/Applications`. `./scripts/make-dmg.sh` packages it, and fails if
-  anything else ends up in the image. Hedge on the owner's Mac marks every mounted volume, so
-  local DMGs need `ALLOW_EXTRA_FILES=1` and must not be published; releases come from CI.
-- Releases: move `[Unreleased]` in CHANGELOG.md under `## [x.y.z] - date`, merge, push tag `vx.y.z`.
-  `.github/workflows/release.yml` builds, publishes the release (notes = that CHANGELOG section) and
-  bumps `Casks/menubar-ddc-control.rb` on `main`. The repo is its own Homebrew tap. Not notarized
-  (ad-hoc signed, by choice).
+  and with `--install` copies it to `~/Applications`. `./scripts/make-dmg.sh` packages it with an Applications shortcut.
+- Public releases use the tested CI build, a local Developer ID signature and Apple notarization.
+  Follow [the release steps](docs/releasing.md). The Release workflow validates the draft DMG,
+  publishes it and bumps the Homebrew cask on main.
 - Theme: Rosé Pine Moon/Dawn in `Sources/MenubarDDCControl/Theme.swift` (values from rose-pine/palette).
   Use `Theme.*` colours, never system ones: `secondaryText` (subtle nudged toward text for 4.5:1),
   `gold` only for warning *icons* (2.2:1 on Dawn), `link` for links, `muted` for decoration only.

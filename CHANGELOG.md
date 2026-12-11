@@ -5,6 +5,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-11
+
+- GitHub and Homebrew distribute the same Developer ID–signed, Apple-notarized disk image. The app includes a signed CLI and a stapled notarization ticket for offline verification.
+- Clarified ASUS compatibility and ProArt testing over Thunderbolt and HDMI.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

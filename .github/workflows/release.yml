@@ -1,38 +1,48 @@
 name: Release
 
-# Push a tag like v0.2.0 whose version has a "## [0.2.0]" section in CHANGELOG.md.
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag with a notarized DMG attached to its draft
+        required: true
+        type: string
 
 permissions:
   contents: write
 
+concurrency: release
+
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
     outputs:
       version: ${{ steps.build.outputs.version }}
       sha256: ${{ steps.build.outputs.sha256 }}
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      DEVELOPER_TEAM_ID: ${{ vars.DEVELOPER_TEAM_ID }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
-      - name: Test
-        run: swift test
-      - name: Build app and disk image
+      - name: Verify the draft release
         id: build
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          VERSION="$version" ./scripts/build-app.sh
-          dmg="$(./scripts/make-dmg.sh)"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="${TAG#v}"
+          commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          git merge-base --is-ancestor "$commit" HEAD
+          [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]]
+          dmg="Menubar-DDC-Control-$version.dmg"
+          [[ "$(gh release view "$TAG" --json assets --jq '.assets[].name')" == "$dmg" ]]
+          gh release download "$TAG" --pattern "$dmg"
+          ./scripts/verify-release.sh "$dmg" "$version" "$commit"
           sha="$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
-          echo "dmg=$dmg" >> "$GITHUB_OUTPUT"
       - name: Release notes from CHANGELOG.md
         run: |
           version="${{ steps.build.outputs.version }}"
@@ -53,16 +63,14 @@ jobs:
           brew install --cask menubar-ddc-control
           \`\`\`
 
-          The app is not notarized; see the README for opening it the first time.
+          Apple has notarized the Developer ID–signed app and disk image.
 
           SHA-256 of the disk image: \`${{ steps.build.outputs.sha256 }}\`
           NOTES
       - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "${{ steps.build.outputs.dmg }}" \
-            --title "Menubar DDC Control ${{ steps.build.outputs.version }}" --notes-file notes.md
+          [[ "$(gh release view "$TAG" --json assets --jq '.assets[].digest')" == "sha256:${{ steps.build.outputs.sha256 }}" ]]
+          gh release edit "$TAG" --verify-tag --draft=false --latest --notes-file notes.md
 
   cask:
     needs: release
