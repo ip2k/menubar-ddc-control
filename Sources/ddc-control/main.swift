@@ -5,6 +5,7 @@ let usage = """
 usage: ddc-control [--display <name>] <command>
 
   list                      external displays and whether they answer DDC/CI
+  firmware                  read the PA27USD scaler firmware version
   caps                      the display's capabilities string, parsed
   get <code>                read a VCP code (hex like 0x10, or a name below)
   set <code> <value>        write a VCP code
@@ -70,6 +71,15 @@ do {
             }
             print("\(display.name) [\(display.identity.manufacturerID) id \(display.id)]: \(state)")
         }
+    case "firmware":
+        guard arguments.count == 1 else { fail(usage) }
+        let display = target()
+        guard let profile = ProArtProfile(identity: display.identity), let code = profile.firmwareCode else {
+            fail("Firmware identification is supported for the ASUS PA27USD. Select it with --display PA27USD.")
+        }
+        let reading = try channel(display).readVCP(code)
+        guard let version = profile.scalerVersion(reading) else { fail("Unrecognized scaler firmware reply.") }
+        print("\(profile.model) scaler \(version) (panel ID \(reading.current))")
     case "caps":
         let caps = try channel(target()).capabilities()
         print(caps.raw)

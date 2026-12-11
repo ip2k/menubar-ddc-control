@@ -5,6 +5,21 @@ import Testing
     let identity = EDIDIdentity(vendor: 0x06b3, model: 1, serial: 1, name: "PA32QCV")
     let capabilities = Capabilities(parsing: "(vcp(04 10 60(0F 11 15) 72 D6(01 04 05) E3(09 14) EB(00 01) F5 FB(01 02 03 04) FD(1A04)))")
 
+    @Test func scalerRevisionIsReadOnlyAndModelSpecific() throws {
+        let caps = Capabilities(parsing: "(vcp(FF))")
+        let panel = EDIDIdentity(vendor: 0x06b3, model: 1, serial: 0, name: "PA27USD")
+        let profile = try #require(ProArtProfile(identity: panel, capabilities: caps))
+        let code = try #require(profile.firmwareCode)
+        let reading = VCPReading(current: 48, maximum: 101)
+        #expect(code == VCPCode(0xff))
+        #expect(profile.scalerVersion(reading) == "MCM101")
+        #expect(profile.scalerVersion(nil) == nil)
+        #expect(profile.scalerVersion(.init(current: 101, maximum: 0)) == nil)
+        #expect(profile.scalerVersion(.init(current: 0, maximum: 65535)) == nil)
+        #expect(!profile.settings.contains(code))
+        #expect(ProArtProfile(identity: identity)?.scalerVersion(reading) == nil)
+    }
+
     @Test func knownTargetsAndCommandsOnly() throws {
         let profile = try #require(ProArtProfile(identity: identity, capabilities: capabilities))
         #expect(ProArtProfile(identity: .init(vendor: 0, model: 1, serial: 1, name: "PA32QCV")) == nil)

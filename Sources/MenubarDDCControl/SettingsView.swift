@@ -224,6 +224,13 @@ struct DisplayDetail: View {
                 LabeledContent("Controller", value: [caps.model, caps.fields["type"]].compactMap { $0 }.joined(separator: ", "))
                 LabeledContent("MCCS version", value: caps.mccsVersion ?? "—")
             }
+            if let profile = model.proArt, let code = profile.firmwareCode {
+                LabeledContent("Scaler firmware", value: profile.scalerVersion(model.info[code]) ?? "Unavailable")
+                Link("ASUS firmware downloads", destination: URL(string: "https://www.asus.com/supportonly/pa27usd/helpdesk_bios/")!)
+                    .foregroundStyle(Theme.link)
+                Link("MCM103 update guide for Windows", destination: URL(string: "https://dlcdnets.asus.com/pub/ASUS/LCD%20Monitors/PA27USD/PA27USD_FW_OneKey_Update_SOP.pdf?model=PA27USD")!)
+                    .foregroundStyle(Theme.link)
+            }
             if let refresh = model.info[.verticalFrequency] {
                 LabeledContent("Refresh rate", value: String(format: "%.2f Hz", Double(refresh.current) / 100))
             }

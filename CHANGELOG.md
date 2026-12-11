@@ -5,9 +5,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-11
+
 ### Added
 
-- Private preview of ProArt PA27USD and PA32QCV controls, an OSD keypad with a configurable shortcut, per-display reconnect, and capability-based JSON backup and verified restore.
+- ASUS ProArt PA27USD and PA32QCV controls, an OSD keypad with a configurable shortcut, per-display reconnect, and capability-based JSON backup and verified restore.
+- PA27USD scaler firmware identification in Settings and the CLI, with links to the Windows MCM103 guide and ASUS firmware downloads.
 
 ### Documentation
 

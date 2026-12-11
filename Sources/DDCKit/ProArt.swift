@@ -31,6 +31,15 @@ public struct ProArtProfile: Sendable {
 
     public var preset: VCPCode { VCPCode(0xe3) }
 
+    /// The PA27USD SDK reads the scaler revision from the maximum word of Get VCP FF.
+    /// The current word identifies the panel. Keep this query outside writable settings.
+    public var firmwareCode: VCPCode? { model == "PA27USD" ? VCPCode(0xff) : nil }
+
+    public func scalerVersion(_ reading: VCPReading?) -> String? {
+        guard firmwareCode != nil, let reading, (1...999).contains(reading.maximum) else { return nil }
+        return String(format: "MCM%03d", reading.maximum)
+    }
+
     private static let presetVariants = [0x0f01, 0x0f02, 0x1001, 0x1002, 0x1303, 0x1304, 0x1401, 0x1402]
 
     private static let names: [UInt8: String] = [

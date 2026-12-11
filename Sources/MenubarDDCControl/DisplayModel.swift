@@ -132,7 +132,8 @@ final class DisplayModel: Identifiable {
         link = .hardware
         message = nil
         await refresh()
-        let infoCodes = Self.infoCodes.filter { caps?.supports($0) ?? true }
+        var infoCodes = Self.infoCodes.filter { caps?.supports($0) ?? true }
+        if let firmware = proArt?.firmwareCode { infoCodes.append(firmware) }
         let facts = await Self.read(infoCodes, from: ddc)
         if display.ddc === ddc { info = facts }
     }
