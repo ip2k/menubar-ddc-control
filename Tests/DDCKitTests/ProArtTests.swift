@@ -31,6 +31,16 @@ import Testing
         #expect(report.mismatches.map(\.code) == [VCPCode(0xeb)])
     }
 
+    @Test func proArtPresetUsesE3EvenWhenDCIsAdvertised() throws {
+        let caps = Capabilities(parsing: "(vcp(DC(26) E3(09 0F 10 14)))")
+        let profile = try #require(ProArtProfile(identity: identity, capabilities: caps))
+        #expect(profile.preset == VCPCode(0xe3))
+        #expect(profile.settingValue(profile.preset, raw: 0x0f02) == 0x0f02)
+        #expect(profile.settingValue(profile.preset, raw: 0x09ff) == 0x0900)
+        #expect(profile.choices(profile.preset)?.contains(0x1001) == true)
+        #expect(profile.choices(profile.preset)?.contains(0x1303) == false)
+    }
+
     @Test func refusedOrUnreadableSettingsCannotReportSuccessfulRestore() throws {
         let profile = try #require(ProArtProfile(identity: identity, capabilities: capabilities))
         var attempted = false

@@ -43,6 +43,7 @@ final class AppModel {
         Self.migrateSettingsFromOldBundleID()
         snapshots = load([Snapshot].self, forKey: Keys.snapshots) ?? []
         originals = load([String: OriginalState].self, forKey: Keys.originals) ?? [:]
+        selectedID = UserDefaults.standard.string(forKey: "selectedDisplay")
         rescan()
         reloadProfiles()
         _ = remote
@@ -74,6 +75,7 @@ final class AppModel {
     func select(_ id: String?) {
         guard let id, id != selectedID else { return }
         selectedID = id
+        UserDefaults.standard.set(id, forKey: "selectedDisplay")
         reconnectSelected()
     }
 
@@ -84,6 +86,7 @@ final class AppModel {
     }
 
     func rescan(reconnecting key: String? = nil) {
+        remote.invalidateConnection()
         var next: [DisplayModel] = []
         for display in DisplayDirectory.externalDisplays() where Self.debugShows(display) {
             let model: DisplayModel

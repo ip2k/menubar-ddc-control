@@ -407,7 +407,7 @@ struct LinkBadge: View {
                 Image(systemName: "cpu").foregroundStyle(Theme.gold)
             }
                 .font(.caption)
-                .help("This connection does not carry DDC/CI; adjustments are made by the GPU")
+                .help("No verified DDC/CI reply. GPU adjustments are available.")
         }
     }
 }

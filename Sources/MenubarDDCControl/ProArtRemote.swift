@@ -9,6 +9,7 @@ final class ProArtRemote {
     @ObservationIgnored private var keyMonitor: Any?
     @ObservationIgnored private let shortcut = GlobalShortcut()
     @ObservationIgnored private let bus = DispatchQueue(label: "MenubarDDCControl.OSD")
+    @ObservationIgnored private var session = Operation()
     var recording = false
     var shortcutTitle = "Set Shortcut…"
     var feedback = ""
@@ -48,10 +49,18 @@ final class ProArtRemote {
         window?.makeKeyAndOrderFront(nil)
     }
 
+    func invalidateConnection() {
+        session.cancel()
+        session = Operation()
+        feedback = ""
+    }
+
     func send(_ command: OSDCommand) {
         guard let model = app?.selected, model.proArt != nil, let channel = model.display.ddc,
               !model.isBusy else { return }
+        let session = self.session
         bus.async { [weak self] in
+            guard !session.isCancelled else { return }
             let message: String
             do {
                 try channel.writeVCP(VCPCode(0xeb), command.rawValue)
@@ -137,8 +146,13 @@ private struct ProArtPad: View {
             }
             let status = app.selected?.link == .hardware ? "Monitor answered DDC." :
                 (app.selected?.link == .probing ? "Checking DDC…" : "No verified DDC reply.")
-            Text(remote.recording ? "Press a shortcut, or Esc to cancel." : remote.feedback.isEmpty ? status : remote.feedback)
-                .foregroundStyle(Theme.secondaryText).frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(status)
+                if remote.recording { Text("Press a shortcut, or Esc to cancel.") }
+                else if !remote.feedback.isEmpty { Text(remote.feedback) }
+            }
+            .foregroundStyle(Theme.secondaryText)
+            .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
         }
         .padding(20).frame(width: 350).foregroundStyle(Theme.text).tint(Theme.accent).background(Theme.base)
         .onChange(of: app.selected?.id) { remote.feedback = ""; remote.recording = false }

@@ -108,7 +108,7 @@ do {
         guard !dump.values.isEmpty else { fail("No verified readings to back up.") }
         let data = try DDCDump.encoder.encode(dump)
         if arguments.count == 2 {
-            try data.write(to: URL(fileURLWithPath: arguments[1]))
+            try data.write(to: URL(fileURLWithPath: arguments[1]), options: .atomic)
         } else {
             print(String(decoding: data, as: UTF8.self))
         }
@@ -120,6 +120,7 @@ do {
         guard dump.matches(display.identity) else { fail("that file is from \(dump.display.name ?? "another monitor"), not \(display.name)") }
         let caps = try? ddc.capabilities()
         let profile = ProArtProfile(identity: display.identity, capabilities: caps)
+        guard !dump.restorableState.values.isEmpty else { fail("This backup has no writable settings.") }
         let report = ddc.restore(dump.restorableState, allowColorDefaults: caps?.supports(.restoreColorDefaults) ?? false, profile: profile)
         for m in report.mismatches { print("NOT restored: \(m.code) wanted \(m.wanted), is \(m.actual.map(String.init) ?? "unreadable")") }
         print(report.succeeded ? "wrote back \(dump.restorableState.values.count) settings" : "some settings were not restored")
@@ -141,7 +142,7 @@ do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
-            try encoder.encode(state).write(to: URL(fileURLWithPath: arguments[2]))
+            try encoder.encode(state).write(to: URL(fileURLWithPath: arguments[2]), options: .atomic)
             print("saved \(state.values.count) settings")
         case ("restore", 3):
             let decoder = JSONDecoder()

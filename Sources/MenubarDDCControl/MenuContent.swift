@@ -110,7 +110,7 @@ struct DisplayQuickControls: View {
                     SoftwareBalanceSliders(model: model)
                 }
             case .softwareOnly:
-                Text("This connection doesn't carry DDC/CI, so the monitor's own settings can't be reached. Only GPU adjustments are available.")
+                Text("No verified DDC/CI reply from this display. Use Refresh to reconnect. GPU adjustments are available.")
                     .font(.caption)
                     .foregroundStyle(Theme.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)

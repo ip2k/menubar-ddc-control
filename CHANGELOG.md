@@ -5,6 +5,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Private preview of ProArt PA27USD and PA32QCV controls, an OSD keypad with a configurable shortcut, per-display reconnect, and capability-based JSON backup and verified restore.
+
 ### Documentation
 
 - `docs/research/`: the investigation log (including two incidents and their recovery), colour-science

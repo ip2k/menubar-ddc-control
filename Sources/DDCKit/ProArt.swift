@@ -29,7 +29,9 @@ public struct ProArtProfile: Sendable {
         caps = capabilities
     }
 
-    public var preset: VCPCode { VCPCode(caps?.supports(VCPCode(0xdc)) == true ? 0xdc : 0xe3) }
+    public var preset: VCPCode { VCPCode(0xe3) }
+
+    private static let presetVariants = [0x0f01, 0x0f02, 0x1001, 0x1002, 0x1303, 0x1304, 0x1401, 0x1402]
 
     private static let names: [UInt8: String] = [
         0x60: "Input source", 0x62: "Volume", 0x6b: "Backlight", 0x6c: "Red black level",
@@ -40,7 +42,8 @@ public struct ProArtProfile: Sendable {
         0xf4: "PIP/PBP mode", 0xf5: "PIP/PBP input sources", 0xf6: "PIP/PBP secondary sources",
         0xf7: "PIP/PBP size and audio", 0xf8: "PIP/PBP colour setting", 0xfb: "Shortcut assignments",
         0x52: "Active control", 0xc0: "Display usage time", 0xeb: "OSD navigation",
-        0xec: "Reset command", 0xfc: "Feature flags", 0xfd: "Ambient light and uniformity",
+        0xec: "Reset command", 0xed: "Proximity sensor", 0x0f: "Calibration controller",
+        0xe9: "Sensor reading", 0xff: "Firmware information", 0xfc: "Feature flags", 0xfd: "Ambient light and uniformity",
         0xef: "Monitor support flags", 0xe5: "Dimming control", 0xf9: "OLED screen move"
     ]
 
@@ -52,7 +55,7 @@ public struct ProArtProfile: Sendable {
     // Mode and picture precede luminance. Input and power can take the link offline.
     public var settings: [VCPCode] {
         let extra: [UInt8] = [0x6b, 0x6c, 0x6e, 0x70, 0x72, 0x8a, 0x90, 0xe0, 0xe1, 0xe4,
-                               0xe6, 0xe7, 0xea, 0xf2, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xfb, 0xfc, 0xfd,
+                               0xaa, 0xe5, 0xe6, 0xe7, 0xea, 0xed, 0xf2, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfb, 0xfc, 0xfd,
                                0x62, 0x60, 0xd6]
         let ordered = [preset] + DisplayState.restorableCodes + extra.map { VCPCode($0) }
         return ordered.filter { caps?.supports($0) == true }
@@ -65,13 +68,17 @@ public struct ProArtProfile: Sendable {
         guard let advertised = caps?.vcp[code], !advertised.isEmpty else { return nil }
         // D6=05 is a write-only power-off command, never a state to replay.
         let options = advertised.filter { code.rawValue != 0xd6 || $0 != 5 }
-        return options.map { code == preset && code.rawValue == 0xe3 ? Int($0) << 8 : Int($0) }
+        if code == preset {
+            let bases = options.map { Int($0) << 8 }
+            return (bases + Self.presetVariants.filter { bases.contains($0 & 0xff00) }).sorted()
+        }
+        return options.map(Int.init)
     }
 
     public func settingValue(_ code: VCPCode, raw: Int) -> Int {
-        if code == preset && code.rawValue == 0xe3 {
+        if code == preset {
             // HDR variants have meaningful low bytes.
-            if [0x1400, 0x1401, 0x1402, 0x1303, 0x1304].contains(raw) { return raw }
+            if Self.presetVariants.contains(raw) { return raw }
             return raw & 0xff00
         }
         return raw
@@ -90,7 +97,7 @@ public struct ProArtProfile: Sendable {
     }
 
     public func isPacked(_ code: VCPCode) -> Bool {
-        [0xf5, 0xf6, 0xf7, 0xf8, 0xfb].contains(code.rawValue)
+        [0xe5, 0xf5, 0xf6, 0xf7, 0xf8, 0xfb].contains(code.rawValue)
     }
 
     /// Overlay only bits the monitor supports. Reserved bits remain exactly as read.
@@ -117,8 +124,6 @@ public struct ProArtProfile: Sendable {
             return high <= reading.maximum >> 8 && low <= reading.maximum & 255
         }
         if let choices = choices(code) {
-            if code == preset && code.rawValue == 0xe3 &&
-                [0x1401, 0x1402, 0x1303, 0x1304].contains(value) { return choices.contains(value & 0xff00) }
             return choices.contains(value)
         }
         return value <= reading.maximum && reading.maximum > 0
@@ -128,8 +133,9 @@ public struct ProArtProfile: Sendable {
         if code.rawValue == 0x72 { return String(format: "%.1f", 1 + Double(value >> 8) / 100) }
         if code == .osdLanguage { return VCPNames.osdLanguage(UInt8(clamping: value)) }
         if code == .colorPreset { return VCPNames.colorPreset(UInt8(clamping: value)) }
+        if code.rawValue == 0x60, let name = [0x0f: "DisplayPort", 0x11: "HDMI 1", 0x12: "HDMI 2", 0x15: "Thunderbolt"][value] { return name }
+        if code.rawValue == 0xaa, let name = [1: "Landscape", 2: "Portrait (90°)", 3: "Landscape (180°)", 4: "Portrait (270°)"][value] { return name }
         if code.rawValue == 0xd6, let label = [1: "On", 2: "Standby", 3: "Suspend", 4: "Off"][value] { return label }
-        if code.rawValue == 0xe1 { return value == 0 ? "Off" : "On" }
         return String(format: "0x%02X", value)
     }
 }
@@ -156,6 +162,10 @@ extension ProArtProfile {
         }
         for code in allowed {
             guard let saved = state[code] else { continue }
+            guard UInt16(exactly: saved) != nil else {
+                report.mismatches.append(.init(code: code, wanted: saved, actual: nil))
+                continue
+            }
             let previous = try? read(code)
             let decoded = profile.settingValue(code, raw: saved)
             let wanted = previous.map { profile.mergedValue(decoded, for: code, reading: $0) } ?? decoded

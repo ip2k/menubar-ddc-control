@@ -93,7 +93,7 @@ struct DisplayDetail: View {
                 } else { hardwareSections }
             case .softwareOnly:
                 ThemedSection {
-                    Text("This connection doesn't carry DDC/CI, so the monitor's own settings can't be reached. On M1-generation MacBook Pros the built-in HDMI port never passes DDC/CI; connect over USB-C or DisplayPort to use hardware controls.")
+                    Text("No verified DDC/CI reply from this display. Click Refresh to reconnect. If the monitor menu is available, check that DDC/CI is enabled.")
                         .foregroundStyle(Theme.secondaryText)
                 } header: {
                     Text("Hardware controls unavailable")

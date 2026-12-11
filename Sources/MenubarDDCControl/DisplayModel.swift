@@ -77,6 +77,8 @@ final class DisplayModel: Identifiable {
         rereadTask?.cancel()
         verifyTasks.values.forEach { $0.cancel() }
         readings.removeAll()
+        lastDump = nil
+        info.removeAll()
         capabilities = nil
         link = .probing
         display = newDisplay
@@ -260,9 +262,16 @@ final class DisplayModel: Identifiable {
         verifyTasks[code]?.cancel()
         verifyTasks[code] = Task {
             try? await Task.sleep(for: .milliseconds(900))
-            guard !Task.isCancelled,
-                  let actual = await Task.detached(operation: { try? ddc.readVCP(code) }).value else { return }
+            guard !Task.isCancelled else { return }
+            let reply = await Task.detached { try? ddc.readVCP(code) }.value
             guard !Task.isCancelled, display.ddc === ddc else { return }
+            guard let actual = reply else {
+                if let proArt {
+                    readings[code] = nil
+                    message = .problem("Couldn’t verify \(proArt.name(code)). Refresh to read it again.")
+                }
+                return
+            }
             let observed = proArt?.settingValue(code, raw: actual.current) ?? actual.current
             guard observed != written, readings[code]?.current == written else { return }
             readings[code] = actual
@@ -377,6 +386,10 @@ final class DisplayModel: Identifiable {
     func writeBack(_ dump: DDCDump) {
         guard dump.matches(display.identity) else {
             message = .problem("That file is from \(dump.display.name ?? "another monitor") (model \(dump.display.model)), not this one; nothing was written.")
+            return
+        }
+        guard !dump.restorableState.values.isEmpty else {
+            message = .problem("This backup has no writable settings.")
             return
         }
         restore(to: dump.restorableState, profile: profile, software: software,
