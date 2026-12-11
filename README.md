@@ -4,10 +4,9 @@
 
 # Menubar DDC Control
 
-Control your monitor's own settings from the macOS menu bar: brightness, contrast, sharpness,
-colour presets, white point and more, sent to the monitor over DDC/CI. It works with most
-DDC/CI monitors, and it was built for the **CORSAIR XENEON EDGE**. The Edge has no on-screen
-menu, and its official app (iCUE) is Windows-only, so on a Mac this is the way to reach its settings.
+Control the hardware settings of ASUS monitors, the CORSAIR XENEON EDGE and other compatible DDC/CI displays from the macOS menu bar or CLI. On supported ASUS ProArt models you can also navigate the monitor’s on-screen menu with the keyboard.
+
+Multiple ProArt monitors were tested over Thunderbolt and HDMI, including the PA27USD and PA32QCV. Available controls depend on the model, firmware and connection. Compatibility across all ASUS monitors is not guaranteed.
 
 <p align="center">
   <img src="docs/images/popover.png" width="700" alt="The menu bar popover in Rosé Pine Moon (dark mode) and Rosé Pine Dawn (light mode): monitor brightness, contrast, colour preset and white point, with GPU adjustments collapsed">
@@ -130,13 +129,7 @@ for this one. This also puts `ddc-control` on your `PATH`. Update with `brew upg
 **Disk image:** download `Menubar-DDC-Control-<version>.dmg` from
 [Releases](https://github.com/ip2k/menubar-ddc-control/releases), open it, and drag the app to Applications.
 
-**Opening it the first time.** The app is ad-hoc signed, not notarized by Apple, so macOS blocks
-it the first time. Either open it once, then go to **System Settings → Privacy & Security** and
-click **Open Anyway**, or run:
-
-```sh
-xattr -dr com.apple.quarantine "/Applications/Menubar DDC Control.app"
-```
+Starting with version 0.4.1, the release DMG contains a Developer ID–signed app and bundled CLI. The app and disk image carry Apple notarization tickets. Open the installed app from Applications. macOS may show its standard first-open confirmation for downloaded software.
 
 ## The connection matters
 

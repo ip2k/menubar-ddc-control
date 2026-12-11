@@ -5,7 +5,7 @@ cask "menubar-ddc-control" do
 
   url "https://github.com/ip2k/menubar-ddc-control/releases/download/v#{version}/Menubar-DDC-Control-#{version}.dmg"
   name "Menubar DDC Control"
-  desc "Control DDC/CI monitors, including the CORSAIR XENEON EDGE, from the menu bar"
+  desc "Menu bar controls for ASUS, CORSAIR and other DDC/CI monitors"
   homepage "https://github.com/ip2k/menubar-ddc-control"
 
   livecheck do
@@ -20,9 +20,4 @@ cask "menubar-ddc-control" do
   binary "#{appdir}/Menubar DDC Control.app/Contents/Resources/ddc-control"
 
   zap trash: "~/Library/Preferences/com.ip2k.MenubarDDCControl.plist"
-
-  caveats <<~EOS
-    Menubar DDC Control is not notarized. If macOS refuses to open it, run:
-      xattr -dr com.apple.quarantine "#{appdir}/Menubar DDC Control.app"
-  EOS
 end
