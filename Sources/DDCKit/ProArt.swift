@@ -40,7 +40,8 @@ public struct ProArtProfile: Sendable {
         0xf4: "PIP/PBP mode", 0xf5: "PIP/PBP input sources", 0xf6: "PIP/PBP secondary sources",
         0xf7: "PIP/PBP size and audio", 0xf8: "PIP/PBP colour setting", 0xfb: "Shortcut assignments",
         0x52: "Active control", 0xc0: "Display usage time", 0xeb: "OSD navigation",
-        0xec: "Reset command", 0xfc: "Feature flags", 0xfd: "Feature commands"
+        0xec: "Reset command", 0xfc: "Feature flags", 0xfd: "Ambient light and uniformity",
+        0xef: "Monitor support flags", 0xe5: "Dimming control", 0xf9: "OLED screen move"
     ]
 
     public func name(_ code: VCPCode) -> String {
@@ -51,7 +52,8 @@ public struct ProArtProfile: Sendable {
     // Mode and picture precede luminance. Input and power can take the link offline.
     public var settings: [VCPCode] {
         let extra: [UInt8] = [0x6b, 0x6c, 0x6e, 0x70, 0x72, 0x8a, 0x90, 0xe0, 0xe1, 0xe4,
-                               0xe6, 0xe7, 0xea, 0xf2, 0xf4, 0x62, 0x60, 0xd6]
+                               0xe6, 0xe7, 0xea, 0xf2, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xfb, 0xfc, 0xfd,
+                               0x62, 0x60, 0xd6]
         let ordered = [preset] + DisplayState.restorableCodes + extra.map { VCPCode($0) }
         return ordered.filter { caps?.supports($0) == true }
     }
@@ -59,7 +61,7 @@ public struct ProArtProfile: Sendable {
     /// Return nil for a continuous setting. ASUS writes ordinary E3 preset indices in the high byte.
     public func choices(_ code: VCPCode) -> [Int]? {
         if code.rawValue == 0x72 { return [0x5000, 0x6400, 0x7800, 0x8c00, 0xa000] }
-        if [.brightness, .contrast, .sharpness].contains(code) { return nil }
+        if isPacked(code) || mask(for: code) != nil || [.brightness, .contrast, .sharpness].contains(code) { return nil }
         guard let advertised = caps?.vcp[code], !advertised.isEmpty else { return nil }
         // D6=05 is a write-only power-off command, never a state to replay.
         let options = advertised.filter { code.rawValue != 0xd6 || $0 != 5 }
@@ -75,8 +77,45 @@ public struct ProArtProfile: Sendable {
         return raw
     }
 
+    public static let sensorBits = [(0x0100, "Uniformity compensation"), (0x0800, "Ambient brightness"),
+                                    (0x1000, "Ambient colour temperature")]
+
+    /// Maximum is a supported-bit mask for the two flag registers.
+    public func mask(for code: VCPCode) -> Int? {
+        switch code.rawValue {
+        case 0xfd: return 0x1900
+        case 0xfc: return 0xffff
+        default: return nil
+        }
+    }
+
+    public func isPacked(_ code: VCPCode) -> Bool {
+        [0xf5, 0xf6, 0xf7, 0xf8, 0xfb].contains(code.rawValue)
+    }
+
+    /// Overlay only bits the monitor supports. Reserved bits remain exactly as read.
+    public func mergedValue(_ wanted: Int, for code: VCPCode, reading: VCPReading) -> Int {
+        guard let mask = mask(for: code) else { return wanted }
+        let editable = mask & reading.maximum
+        return (reading.current & ~editable) | (wanted & editable)
+    }
+
     public func accepts(_ code: VCPCode, value: Int, reading: VCPReading) -> Bool {
         guard settings.contains(code), UInt16(exactly: value) != nil else { return false }
+        if let mask = mask(for: code) {
+            return mask & reading.maximum != 0 && mergedValue(value, for: code, reading: reading) == value
+        }
+        if isPacked(code) {
+            let high = value >> 8, low = value & 255
+            if [0xf5, 0xf6, 0xfb].contains(code.rawValue) {
+                let source = code.rawValue == 0xfb ? code : VCPCode(0x60)
+                let advertised = (caps?.vcp[source] ?? []).map(Int.init)
+                // A monitor may report an inactive or fixed source in one half of a pair.
+                return (high == reading.current >> 8 || advertised.contains(high)) &&
+                       (low == reading.current & 255 || advertised.contains(low))
+            }
+            return high <= reading.maximum >> 8 && low <= reading.maximum & 255
+        }
         if let choices = choices(code) {
             if code == preset && code.rawValue == 0xe3 &&
                 [0x1401, 0x1402, 0x1303, 0x1304].contains(value) { return choices.contains(value & 0xff00) }
@@ -98,6 +137,17 @@ public struct ProArtProfile: Sendable {
 extension DDCChannel {
     /// A fresh read is required before each restore write. Imported files cannot grant write access.
     func restoreProArt(_ state: DisplayState, profile: ProArtProfile) -> RestoreReport {
+        profile.restore(state, read: readVCP) { code, value in
+            try writeVCP(code, UInt16(value))
+            Thread.sleep(forTimeInterval: code == profile.preset ? 1 : 0.25)
+        }
+    }
+}
+
+extension ProArtProfile {
+    func restore(_ state: DisplayState, read: (VCPCode) throws -> VCPReading,
+                 write: (VCPCode, Int) throws -> Void) -> RestoreReport {
+        let profile = self
         var report = RestoreReport()
         var final: [UInt8: Int] = [:]
         let allowed = profile.settings
@@ -106,18 +156,25 @@ extension DDCChannel {
         }
         for code in allowed {
             guard let saved = state[code] else { continue }
-            let wanted = profile.settingValue(code, raw: saved)
-            let previous = try? readVCP(code)
+            let previous = try? read(code)
+            let decoded = profile.settingValue(code, raw: saved)
+            let wanted = previous.map { profile.mergedValue(decoded, for: code, reading: $0) } ?? decoded
             var actual = previous.map { profile.settingValue(code, raw: $0.current) }
             if actual != wanted, let previous, profile.accepts(code, value: wanted, reading: previous) {
                 do {
-                    try writeVCP(code, UInt16(wanted))
-                    Thread.sleep(forTimeInterval: code == profile.preset ? 1 : 0.25)
-                    actual = try profile.settingValue(code, raw: readVCP(code).current)
+                    try write(code, wanted)
+                    actual = try profile.settingValue(code, raw: read(code).current)
                 } catch { actual = nil }
             }
             final[code.rawValue] = actual
             if actual != wanted { report.mismatches.append(.init(code: code, wanted: wanted, actual: actual)) }
+        }
+        // A later edit can change a previously restored value (for example a colour preset).
+        for code in allowed where final[code.rawValue] != nil && !report.mismatches.contains(where: { $0.code == code }) {
+            let expected = final[code.rawValue]!
+            let observed = (try? read(code)).map { profile.settingValue(code, raw: $0.current) }
+            final[code.rawValue] = observed
+            if observed != expected { report.mismatches.append(.init(code: code, wanted: expected, actual: observed)) }
         }
         report.final = DisplayState(values: final)
         return report

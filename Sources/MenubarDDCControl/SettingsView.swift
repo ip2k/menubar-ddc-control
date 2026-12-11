@@ -258,12 +258,12 @@ struct SnapshotsPane: View {
                             app.saveSnapshot(named: newName.trimmingCharacters(in: .whitespaces), of: model)
                             newName = ""
                         }
-                        .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty || (model.proArt != nil && !model.canWrite))
                     }
                 } header: {
                     Text("New snapshot of \(model.name)")
                 } footer: {
-                    FooterText("A snapshot records the monitor's preset, white point, gains, brightness, contrast and sharpness, plus the software adjustment and colour profile.")
+                    if model.proArt != nil { FooterText("Reads the selected ProArt’s current restorable settings and saves them with its colour profile and software adjustment.") } else { FooterText("A snapshot records the monitor's preset, white point, gains, brightness, contrast and sharpness, plus the software adjustment and colour profile.") }
                 }
             }
             ThemedSection("Saved") {

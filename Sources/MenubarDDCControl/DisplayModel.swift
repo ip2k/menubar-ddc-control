@@ -365,8 +365,11 @@ final class DisplayModel: Identifiable {
         guard link == .hardware, let ddc = display.ddc else { return }
         let identity = display.identity, caps = capabilities
         runExclusive {
-            self.lastDump = await Task.detached { ddc.dump(identity: identity, capabilities: caps) }.value
-            self.message = .info("Read \(self.lastDump?.values.count ?? 0) values.")
+            let dump = await Task.detached { ddc.dump(identity: identity, capabilities: caps) }.value
+            guard self.display.ddc === ddc else { return }
+            self.lastDump = dump.values.isEmpty ? nil : dump
+            self.message = dump.values.isEmpty ? .problem("No valid settings replies.")
+                : .info("Read \(dump.values.count) values. \(dump.unanswered.count) unanswered.")
         }
     }
 
@@ -394,6 +397,21 @@ final class DisplayModel: Identifiable {
     }
 
     // MARK: Snapshots
+
+    func captureProArtSnapshot(named name: String, profile: ProArtProfile) {
+        guard canWrite, let ddc = display.ddc else { return }
+        runExclusive {
+            let state = await Task.detached { ddc.captureState(profile: profile) }.value
+            guard self.display.ddc === ddc, !state.values.isEmpty else {
+                self.message = .problem("No verified monitor settings to save.")
+                return
+            }
+            var snapshot = self.snapshot(named: name)
+            snapshot.hardware = state.values
+            self.app?.snapshots.append(snapshot)
+            self.message = .info("Saved \(state.values.count) monitor settings.")
+        }
+    }
 
     func snapshot(named name: String) -> Snapshot {
         var hardware: [UInt8: Int] = [:]

@@ -101,7 +101,12 @@ do {
     case "dump":
         let display = target()
         let ddc = channel(display)
-        let data = try DDCDump.encoder.encode(ddc.dump(identity: display.identity, capabilities: try? ddc.capabilities()))
+        let caps = try? ddc.capabilities()
+        let profile = ProArtProfile(identity: display.identity, capabilities: caps)
+        if profile != nil && caps?.vcp.isEmpty != false { fail("No valid ProArt capabilities reply; backup unavailable.") }
+        let dump = ddc.dump(identity: display.identity, capabilities: caps)
+        guard !dump.values.isEmpty else { fail("No verified readings to back up.") }
+        let data = try DDCDump.encoder.encode(dump)
         if arguments.count == 2 {
             try data.write(to: URL(fileURLWithPath: arguments[1]))
         } else {
@@ -130,7 +135,9 @@ do {
             let state = ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
             for code in state.values.keys.sorted() { print("\(VCPCode(code)) \(state.values[code]!)") }
         case ("save", 3):
-            let state = ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
+            var state = ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
+            guard !state.values.isEmpty else { fail("No verified readings to back up.") }
+            state.displayKey = display.persistentKey
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
@@ -140,6 +147,10 @@ do {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             let state = try decoder.decode(DisplayState.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[2])))
+            if profile != nil || state.displayKey != nil {
+                guard state.displayKey == display.persistentKey else { fail("State belongs to a different or unidentified display.") }
+            }
+            guard !state.values.isEmpty else { fail("The file contains no restorable values.") }
             let report = ddc.restore(state, allowColorDefaults: caps?.supports(.restoreColorDefaults) ?? false, profile: profile)
             if report.usedColorDefaults { print("gains were refused; sent restore colour defaults (0x08)") }
             if report.succeeded {

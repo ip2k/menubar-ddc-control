@@ -201,7 +201,9 @@ final class AppModel {
     // MARK: Snapshots
 
     func saveSnapshot(named name: String, of model: DisplayModel) {
-        snapshots.append(model.snapshot(named: name))
+        if let profile = model.proArt {
+            model.captureProArtSnapshot(named: name, profile: profile)
+        } else { snapshots.append(model.snapshot(named: name)) }
     }
 
     func apply(_ snapshot: Snapshot) {

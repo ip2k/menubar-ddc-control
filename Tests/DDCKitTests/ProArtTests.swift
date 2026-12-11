@@ -1,0 +1,44 @@
+import Testing
+@testable import DDCKit
+
+@Suite struct ProArtTests {
+    let identity = EDIDIdentity(vendor: 0x06b3, model: 1, serial: 1, name: "PA32QCV")
+    let capabilities = Capabilities(parsing: "(vcp(04 10 60(0F 11 15) 72 D6(01 04 05) E3(09 14) EB(00 01) F5 FB(01 02 03 04) FD(1A04)))")
+
+    @Test func knownTargetsAndCommandsOnly() throws {
+        let profile = try #require(ProArtProfile(identity: identity, capabilities: capabilities))
+        #expect(ProArtProfile(identity: .init(vendor: 0, model: 1, serial: 1, name: "PA32QCV")) == nil)
+        #expect(!profile.settings.contains(VCPCode(0xeb)))
+        #expect(!profile.settings.contains(.restoreFactoryDefaults))
+        #expect(OSDCommand.allCases.map(\.rawValue) == Array(0...7))
+        #expect(DDCProtocol.setVCP(VCPCode(0xeb), OSDCommand.exit.rawValue) == [0x84, 3, 0xeb, 0, 0, 0x53])
+        #expect(profile.choices(VCPCode(0xd6)) == [1, 4])
+    }
+
+    @Test func verifiedWritesRespectRegisterEncoding() throws {
+        let profile = try #require(ProArtProfile(identity: identity, capabilities: capabilities))
+        let mode = VCPCode(0xe3), flags = VCPCode(0xfd), input = VCPCode(0x60)
+        var device: [VCPCode: VCPReading] = [mode: .init(current: 0x14ff, maximum: 0x17ff),
+            flags: .init(current: 4, maximum: 0x1a04), input: .init(current: 0x11, maximum: 0x14)]
+        var writes: [VCPCode] = []
+        let state = DisplayState(values: [0xe3: 0x09ff, 0xfd: 0x1800, 0x60: 0x15, 0xeb: 7])
+        let report = profile.restore(state, read: { try #require(device[$0]) }, write: { code, value in
+            writes.append(code)
+            device[code]?.current = code == mode ? value | 0xff : value
+        })
+        #expect(writes == [mode, flags, input])
+        #expect(device[flags]?.current == 0x1804)
+        #expect(report.mismatches.map(\.code) == [VCPCode(0xeb)])
+    }
+
+    @Test func refusedOrUnreadableSettingsCannotReportSuccessfulRestore() throws {
+        let profile = try #require(ProArtProfile(identity: identity, capabilities: capabilities))
+        var attempted = false
+        let report = profile.restore(.init(values: [0x10: 20, 0x60: 0xfe]), read: { code in
+            if code == .brightness { throw DDCError.noReply }
+            return VCPReading(current: 17, maximum: 20)
+        }, write: { _, _ in attempted = true })
+        #expect(!attempted)
+        #expect(report.mismatches.count == 2)
+    }
+}

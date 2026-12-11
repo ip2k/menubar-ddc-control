@@ -3,6 +3,7 @@ import Foundation
 /// A monitor's writable settings at one moment, read without writing anything.
 public struct DisplayState: Codable, Equatable, Sendable {
     public var values: [UInt8: Int]
+    public var displayKey: String?
     public var capturedAt: Date
 
     public init(values: [UInt8: Int], capturedAt: Date = .now) {
