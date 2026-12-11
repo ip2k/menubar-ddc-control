@@ -5,7 +5,7 @@ cd "${0:A:h}/.."
 app="${1:-build/Menubar DDC Control.app}"
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-dmg="build/Menubar-DDC-Control-$version.dmg"
+dmg="${2:-build/Menubar-DDC-Control-$version.dmg}"
 stage="$(mktemp -d build/dmg.XXXXXXXX)"
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/root"
