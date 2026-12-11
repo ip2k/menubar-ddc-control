@@ -30,7 +30,11 @@ public final class DDCChannel: @unchecked Sendable {
         FileManager.default.temporaryDirectory.appending(path: "DDCKit.lock").path, O_CREAT | O_RDWR, 0o600
     )
 
+    private static let processBusLock = NSLock()
+
     private func withBusLock<T>(_ body: () throws -> T) rethrows -> T {
+        Self.processBusLock.lock()
+        defer { Self.processBusLock.unlock() }
         let fd = Self.busLockDescriptor
         if fd >= 0 { flock(fd, LOCK_EX) }
         defer { if fd >= 0 { flock(fd, LOCK_UN) } }
@@ -58,16 +62,13 @@ public final class DDCChannel: @unchecked Sendable {
 
     /// Sends a request and parses the reply, retrying because DDC replies are sometimes
     /// dropped or garbled; the checksum is what tells a good reply from a bad one.
-    private func transact<T>(_ request: [UInt8], replyLength: Int, parse: ([UInt8]) -> T?) throws -> T {
+    private func transactLocked<T>(_ request: [UInt8], replyLength: Int, parse: ([UInt8]) -> T?) throws -> T {
         var lastError: DDCError = .noReply
         for _ in 0..<max(attempts, 1) {
             do {
-                let parsed = try withBusLock {
-                    try write(request)
-                    pause()
-                    return parse(try read(count: replyLength))
-                }
-                if let parsed { return parsed }
+                try write(request)
+                pause()
+                if let parsed = parse(try read(count: replyLength)) { return parsed }
                 lastError = .noReply
             } catch let error as DDCError {
                 lastError = error
@@ -77,8 +78,8 @@ public final class DDCChannel: @unchecked Sendable {
         throw lastError
     }
 
-    private func readVCPOnQueue(_ code: VCPCode) throws -> VCPReading {
-        let reply = try transact(DDCProtocol.getVCP(code), replyLength: DDCProtocol.vcpReplyLength) {
+    private func readVCPLocked(_ code: VCPCode) throws -> VCPReading {
+        let reply = try transactLocked(DDCProtocol.getVCP(code), replyLength: DDCProtocol.vcpReplyLength) {
             DDCProtocol.parseVCPReply($0, for: code)
         }
         switch reply {
@@ -90,7 +91,7 @@ public final class DDCChannel: @unchecked Sendable {
     // MARK: Public API
 
     public func readVCP(_ code: VCPCode) throws -> VCPReading {
-        try queue.sync { try readVCPOnQueue(code) }
+        try queue.sync { try withBusLock { try readVCPLocked(code) } }
     }
 
     public func writeVCP(_ code: VCPCode, _ value: UInt16) throws {
@@ -102,15 +103,32 @@ public final class DDCChannel: @unchecked Sendable {
         }
     }
 
+    /// Keep a packed register's other byte or flags intact, including changes made via the OSD.
+    public func editField(_ code: VCPCode, mask: Int, bits: Int, profile: ProArtProfile) throws -> VCPReading {
+        try queue.sync {
+            try withBusLock {
+                let current = try readVCPLocked(code)
+                guard let value = profile.fieldValue(code, mask: mask, bits: bits, reading: current)
+                else { throw DDCError.unsupported(code) }
+                if value == current.current { return current }
+                try write(DDCProtocol.setVCP(code, UInt16(value)))
+                Thread.sleep(forTimeInterval: max(settleDelay, 0.25))
+                return try readVCPLocked(code)
+            }
+        }
+    }
+
     /// Reads the capabilities string, fragment by fragment.
     public func capabilities() throws -> Capabilities {
         try queue.sync {
             var bytes: [UInt8] = []
             while bytes.count < 4096 {
                 let offset = bytes.count
-                let fragment = try transact(DDCProtocol.capabilitiesRequest(offset: offset),
-                                            replyLength: DDCProtocol.capabilitiesChunkReadLength) {
-                    DDCProtocol.parseCapabilitiesFragment($0, expectedOffset: offset)
+                let fragment = try withBusLock {
+                    try transactLocked(DDCProtocol.capabilitiesRequest(offset: offset),
+                                       replyLength: DDCProtocol.capabilitiesChunkReadLength) {
+                        DDCProtocol.parseCapabilitiesFragment($0, expectedOffset: offset)
+                    }
                 }
                 if fragment.isEmpty { break }
                 bytes += fragment

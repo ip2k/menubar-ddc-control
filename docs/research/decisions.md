@@ -57,3 +57,13 @@ nudged towards `text`, Dawn's gold is kept off text, and links avoid Dawn's iris
 **Debug builds are isolated.** Screenshot and debug runs use `scripts/build-app.sh --debug` (bundle
 `com.ip2k.MenubarDDCControl.debug`) and never touch the installed app's process or settings, after
 incident 2.
+
+## 2026-12-11 · ProArt private preview
+
+Keep the integrated candidate in the private backup repository until the owner approves a public release. The existing native forms, menu extra, IOAV transport and JSON tooling serve both the XENEON and the ProArt displays. An AppKit key monitor scoped to the remote window handles the arrow keys, Return and Esc. A Carbon hotkey opens the remote without requiring system-wide keyboard monitoring.
+
+Use an explicit profile for each supported family. Filter editable registers by the target's live capabilities. Keep reset commands, calibration commands, OSD keypresses and unclassified registers out of snapshot replay. Compare readbacks after a write. Preserve unknown bits when restoring a partially known setting.
+
+## 2026-12-11 · Public ProArt release
+
+Release 0.4.0 adds the ProArt controls and read-only PA27USD firmware identification. Firmware installation stays with the ASUS Windows updater. The release workflow builds the public disk image and publishes its digest to the Homebrew cask.

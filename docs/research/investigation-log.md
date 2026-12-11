@@ -81,3 +81,19 @@ installed app and its settings. Relaunching re-ran the one-time migration from t
 0.3.0 released. Research artefacts that had lived in a temporary directory were lost to a temp
 cleanup; the tools and notes here were rebuilt from the session record, and the icon pipeline was
 checked to reproduce the shipped `AppIcon.icns` byte for byte.
+
+## 2026-12-11 · ProArt over Thunderbolt
+
+Static analysis of the installed DisplayWidget Center 1.5.3 VCPLibrary using REA and Hopper identified VCP 0xEB as the remote keypad. Values 0–7 correspond to exit, open, up, down, right, left, select and back. Both models advertise those values. The dedicated ProArt preset setter uses 0xE3 with its mode in the high byte and specific variant IDs in the low byte. Vendor binaries and disassembly stay outside this repository.
+
+The owner observed the standalone remote opening and navigating the PA27USD menu. Later the display continued carrying a 4K desktop over USB4 while repeated direct current-input requests returned identical malformed replies at 50, 120 and 200 ms. A successful IOKit return code alone cannot distinguish that condition. The cause remains unresolved after a monitor power cycle and cable reseat.
+
+The PA32QCV answered 49 of 54 advertised features. Brightness read 250 of 400, changed to 249, read back at 249, then returned to 250 through verified state restore. An independent read confirmed 250. No full hardware restore was attempted. The PA27USD needs a responsive settings channel for equivalent hardware acceptance. The XENEON responded to a read-only probe.
+
+Serena resolved symbols in this checkout. Rarefaction was rooted in the adjacent standalone project and could not index this sibling checkout. Source, tests and the native build supplied the cross-check.
+
+## 2026-12-11 — ASUS ProArt OSD and PA27USD firmware
+
+The PA27USD and PA32QCV support the ASUS OSD command family at VCP EB. The remote targets the selected EDID, and a successful transport write only confirms submission. The PA27USD answered firmware query FF with maximum 101 and current 48. The ASUS SDK interprets those words as scaler revision MCM101 and panel ID, respectively. The PA32QCV firmware encoding was not verified.
+
+Static analysis with REA and Hopper found that the MCM103 Windows package configures two update stages. The calibration controller enters a USB HID bootloader and receives B00160. The scaler enters a separate mode and receives MCM103 over a USB SCSI interface identified as GCREADER. The additional hub and power-delivery plug-ins in the archive are outside this release's active configuration. Normal-mode USB enumeration cannot establish access to either update interface. Firmware reporting only issues a Get VCP request. Snapshots contain DDC settings and exclude calibration tables and firmware. [ASUS package](https://dlcdnets.asus.com/pub/ASUS/LCD%20Monitors/PA27USD/ASUS_PA27USD_MCM103_OnekeyUpdate_Windows.zip?model=PA27USD) · [Related scaler transport verified on the XG27UCG under Linux](https://github.com/iCoRe12/xg27ucg-linux-updater/blob/main/FLASH-RESULT-2026-07-12.md)

@@ -5,6 +5,7 @@ let usage = """
 usage: ddc-control [--display <name>] <command>
 
   list                      external displays and whether they answer DDC/CI
+  firmware                  read the PA27USD scaler firmware version
   caps                      the display's capabilities string, parsed
   get <code>                read a VCP code (hex like 0x10, or a name below)
   set <code> <value>        write a VCP code
@@ -70,6 +71,15 @@ do {
             }
             print("\(display.name) [\(display.identity.manufacturerID) id \(display.id)]: \(state)")
         }
+    case "firmware":
+        guard arguments.count == 1 else { fail(usage) }
+        let display = target()
+        guard let profile = ProArtProfile(identity: display.identity), let code = profile.firmwareCode else {
+            fail("Firmware identification is supported for the ASUS PA27USD. Select it with --display PA27USD.")
+        }
+        let reading = try channel(display).readVCP(code)
+        guard let version = profile.scalerVersion(reading) else { fail("Unrecognized scaler firmware reply.") }
+        print("\(profile.model) scaler \(version) (panel ID \(reading.current))")
     case "caps":
         let caps = try channel(target()).capabilities()
         print(caps.raw)
@@ -101,9 +111,14 @@ do {
     case "dump":
         let display = target()
         let ddc = channel(display)
-        let data = try DDCDump.encoder.encode(ddc.dump(identity: display.identity, capabilities: try? ddc.capabilities()))
+        let caps = try? ddc.capabilities()
+        let profile = ProArtProfile(identity: display.identity, capabilities: caps)
+        if profile != nil && caps?.vcp.isEmpty != false { fail("No valid ProArt capabilities reply; backup unavailable.") }
+        let dump = ddc.dump(identity: display.identity, capabilities: caps)
+        guard !dump.values.isEmpty else { fail("No verified readings to back up.") }
+        let data = try DDCDump.encoder.encode(dump)
         if arguments.count == 2 {
-            try data.write(to: URL(fileURLWithPath: arguments[1]))
+            try data.write(to: URL(fileURLWithPath: arguments[1]), options: .atomic)
         } else {
             print(String(decoding: data, as: UTF8.self))
         }
@@ -114,30 +129,40 @@ do {
         let dump = try DDCDump.decoder.decode(DDCDump.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[1])))
         guard dump.matches(display.identity) else { fail("that file is from \(dump.display.name ?? "another monitor"), not \(display.name)") }
         let caps = try? ddc.capabilities()
-        let report = ddc.restore(dump.restorableState, allowColorDefaults: caps?.supports(.restoreColorDefaults) ?? false)
+        let profile = ProArtProfile(identity: display.identity, capabilities: caps)
+        guard !dump.restorableState.values.isEmpty else { fail("This backup has no writable settings.") }
+        let report = ddc.restore(dump.restorableState, allowColorDefaults: caps?.supports(.restoreColorDefaults) ?? false, profile: profile)
         for m in report.mismatches { print("NOT restored: \(m.code) wanted \(m.wanted), is \(m.actual.map(String.init) ?? "unreadable")") }
         print(report.succeeded ? "wrote back \(dump.restorableState.values.count) settings" : "some settings were not restored")
         if !report.succeeded { exit(2) }
     case "state":
         guard arguments.count >= 2 else { fail(usage) }
-        let ddc = channel(target())
+        let display = target()
+        let ddc = channel(display)
         let caps = try? ddc.capabilities()
+        let profile = ProArtProfile(identity: display.identity, capabilities: caps)
         switch (arguments[1], arguments.count) {
         case ("show", 2):
-            let state = ddc.captureState { caps?.supports($0) ?? true }
+            let state = ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
             for code in state.values.keys.sorted() { print("\(VCPCode(code)) \(state.values[code]!)") }
         case ("save", 3):
-            let state = ddc.captureState { caps?.supports($0) ?? true }
+            var state = ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
+            guard !state.values.isEmpty else { fail("No verified readings to back up.") }
+            state.displayKey = display.persistentKey
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
-            try encoder.encode(state).write(to: URL(fileURLWithPath: arguments[2]))
+            try encoder.encode(state).write(to: URL(fileURLWithPath: arguments[2]), options: .atomic)
             print("saved \(state.values.count) settings")
         case ("restore", 3):
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             let state = try decoder.decode(DisplayState.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[2])))
-            let report = ddc.restore(state, allowColorDefaults: caps?.supports(.restoreColorDefaults) ?? false)
+            if profile != nil || state.displayKey != nil {
+                guard state.displayKey == display.persistentKey else { fail("State belongs to a different or unidentified display.") }
+            }
+            guard !state.values.isEmpty else { fail("The file contains no restorable values.") }
+            let report = ddc.restore(state, allowColorDefaults: caps?.supports(.restoreColorDefaults) ?? false, profile: profile)
             if report.usedColorDefaults { print("gains were refused; sent restore colour defaults (0x08)") }
             if report.succeeded {
                 print("restored all \(state.values.count) settings")

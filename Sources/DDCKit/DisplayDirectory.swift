@@ -9,11 +9,16 @@ public struct ExternalDisplay: Identifiable, Sendable {
     /// (the M1-generation built-in HDMI port rejects every transfer), so probe before trusting it.
     public let ddc: DDCChannel?
 
+    var sharesIdentity = false
+
     public var name: String { identity.name ?? "Display \(id)" }
     public var isXeneonEdge: Bool { identity.name?.uppercased().contains("XENEON EDGE") == true }
 
-    /// Stable across reconnects and reboots, unlike `CGDirectDisplayID`.
-    public var persistentKey: String { "\(identity.vendor)-\(identity.model)-\(identity.serial)" }
+    /// Distinguish ambiguous CG displays in the picker even though their DDC channels are unavailable.
+    public var persistentKey: String {
+        let key = "\(identity.vendor)-\(identity.model)-\(identity.serial)"
+        return sharesIdentity ? "\(key)-connection-\(id)" : key
+    }
 }
 
 public enum DisplayDirectory {
@@ -24,24 +29,35 @@ public enum DisplayDirectory {
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
 
-        var services = IOAV.externalServices().compactMap { entry in
+        let services = IOAV.externalServices().compactMap { entry in
             EDIDIdentity(edid: entry.edid).map { (identity: $0, service: entry.service) }
         }
 
-        let displays = ids.prefix(Int(count)).filter { CGDisplayIsBuiltin($0) == 0 }.map { id -> ExternalDisplay in
-            let vendor = CGDisplayVendorNumber(id), model = CGDisplayModelNumber(id), serial = CGDisplaySerialNumber(id)
-            // Identical monitors can share vendor, model and serial 0; in that case they are
-            // paired in enumeration order, which can swap two indistinguishable panels.
-            let index = services.firstIndex { $0.identity.vendor == vendor && $0.identity.model == model && $0.identity.serial == serial }
-                ?? services.firstIndex { $0.identity.vendor == vendor && $0.identity.model == model }
-            guard let index else {
-                return ExternalDisplay(id: id, identity: EDIDIdentity(vendor: vendor, model: model, serial: serial, name: nil), ddc: nil)
+        let externalIDs = Array(ids.prefix(Int(count)).filter { CGDisplayIsBuiltin($0) == 0 })
+        let screens = externalIDs.map { EDIDIdentity(vendor: CGDisplayVendorNumber($0), model: CGDisplayModelNumber($0),
+                                             serial: CGDisplaySerialNumber($0), name: nil) }
+        let identities = services.map(\.identity)
+        let displays = zip(externalIDs, screens).map { id, screen -> ExternalDisplay in
+            guard let index = serviceIndex(for: screen, screens: screens, services: identities) else {
+                let duplicate = screens.filter { $0 == screen }.count > 1
+                return ExternalDisplay(id: id, identity: screen, ddc: nil, sharesIdentity: duplicate)
             }
-            let match = services.remove(at: index)
+            let match = services[index]
             return ExternalDisplay(id: id, identity: match.identity, ddc: DDCChannel(service: match.service, label: "\(id)"))
         }
         return displays.sorted { $0.isXeneonEdge && !$1.isXeneonEdge }
     }
+    /// Prefer an unambiguous serial match. Some adapters expose different serials in EDID
+    /// and CoreGraphics, so allow a model-only match when both sides have exactly one.
+    static func serviceIndex(for screen: EDIDIdentity, screens: [EDIDIdentity], services: [EDIDIdentity]) -> Int? {
+        let sameModel: (EDIDIdentity) -> Bool = { $0.vendor == screen.vendor && $0.model == screen.model }
+        let panels = screens.filter(sameModel)
+        let candidates = services.indices.filter { sameModel(services[$0]) }
+        let exact = candidates.filter { services[$0].serial == screen.serial }
+        if exact.count == 1, panels.filter({ $0.serial == screen.serial }).count == 1 { return exact[0] }
+        return panels.count == 1 && candidates.count == 1 ? candidates[0] : nil
+    }
+
 }
 
 /// Behaviour of specific monitors that their capabilities strings don't reveal.

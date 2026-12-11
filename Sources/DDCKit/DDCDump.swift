@@ -64,13 +64,14 @@ public struct DDCDump: Codable, Equatable, Sendable {
 extension DDCChannel {
     /// Reads every code the capabilities string advertises. Never writes. Blocking.
     public func dump(identity: EDIDIdentity, capabilities: Capabilities?) -> DDCDump {
-        let restorable = Set(DisplayState.restorableCodes)
+        let profile = ProArtProfile(identity: identity, capabilities: capabilities)
+        let restorable = Set(profile?.settings ?? DisplayState.restorableCodes)
         let codes = capabilities.map { Array($0.vcp.keys).sorted() } ?? DisplayState.restorableCodes
         var values: [DDCDump.Value] = []
         var unanswered: [String] = []
         for code in codes {
             if let reading = try? readVCP(code) {
-                values.append(.init(code: code.description, name: VCPNames.featureName(code), current: reading.current,
+                values.append(.init(code: code.description, name: profile?.name(code) ?? VCPNames.featureName(code), current: reading.current,
                                     maximum: reading.maximum, restorable: restorable.contains(code)))
             } else {
                 unanswered.append(code.description)
