@@ -15,6 +15,16 @@ menu, and its official app (iCUE) is Windows-only, so on a Mac this is the way t
 
 > Not affiliated with or endorsed by CORSAIR. XENEON is a trademark of CORSAIR MEMORY, Inc.
 
+## ProArt private preview
+
+Select **PA27USD** or **PA32QCV** in the menu bar or in **Settings → Displays**. The arrow beside the display selector lists the currently connected monitors again and opens a fresh connection to the selection.
+
+Choose **Show OSD Remote…**, then **Open Menu**. Arrow keys navigate, Return selects, Esc goes back one level and **X** exits the OSD. The remote window must be active for these keys. **Global open shortcut** lets you record a different shortcut. The remote shows both the last request and whether the monitor answered a settings query. The physical menu is the confirmation for an OSD key.
+
+**ProArt monitor settings** uses the selected panel’s advertised controls and ranges. Picture controls include the ProArt preset, gamma, white balance, input and available PIP/PBP settings. Some vendor-specific values use numeric labels. Modes can restrict which controls answer or accept writes.
+
+Under **ProArt backup and restore**, choose **Read All DDC Values** and then **Save as JSON…**. The file records replies and unanswered controls. **Load JSON and Write Back…** applies the known settings for the same monitor model and verifies them. A backup captures the current mode. Calibration LUTs, firmware, settings confined to a different preset and OSD-only actions are outside that file.
+
 ## Features
 
 **Your monitor's real settings, first.** By default the app changes only the monitor's own

@@ -30,7 +30,11 @@ public final class DDCChannel: @unchecked Sendable {
         FileManager.default.temporaryDirectory.appending(path: "DDCKit.lock").path, O_CREAT | O_RDWR, 0o600
     )
 
+    private static let processBusLock = NSLock()
+
     private func withBusLock<T>(_ body: () throws -> T) rethrows -> T {
+        Self.processBusLock.lock()
+        defer { Self.processBusLock.unlock() }
         let fd = Self.busLockDescriptor
         if fd >= 0 { flock(fd, LOCK_EX) }
         defer { if fd >= 0 { flock(fd, LOCK_UN) } }
