@@ -10,6 +10,7 @@ import DDCKit
 final class AppModel {
     var displays: [DisplayModel] = []
     var selectedID: String?
+    @ObservationIgnored lazy var remote = ProArtRemote(app: self)
     var profiles: [ICCProfile] = []
     var snapshots: [Snapshot] = [] {
         didSet { save(snapshots, forKey: Keys.snapshots) }
@@ -44,6 +45,7 @@ final class AppModel {
         originals = load([String: OriginalState].self, forKey: Keys.originals) ?? [:]
         rescan()
         reloadProfiles()
+        _ = remote
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.scheduleRescan() }
@@ -54,7 +56,7 @@ final class AppModel {
     }
 
     var selected: DisplayModel? {
-        displays.first { $0.id == selectedID } ?? displays.first
+        selectedID.map { id in displays.first { $0.id == id } } ?? displays.first
     }
 
     // MARK: Displays
@@ -69,12 +71,24 @@ final class AppModel {
         }
     }
 
-    func rescan() {
+    func select(_ id: String?) {
+        guard let id, id != selectedID else { return }
+        selectedID = id
+        reconnectSelected()
+    }
+
+    /// Rescan the services without touching the GPU ramps. Only the requested display needs probing.
+    func reconnectSelected() {
+        let key = selected?.id ?? selectedID
+        rescan(reconnecting: key)
+    }
+
+    func rescan(reconnecting key: String? = nil) {
         var next: [DisplayModel] = []
         for display in DisplayDirectory.externalDisplays() where Self.debugShows(display) {
             let model: DisplayModel
             if let existing = displays.first(where: { $0.id == display.persistentKey }) {
-                existing.replace(display: display)
+                if key == nil || key == existing.id { existing.replace(display: display) }
                 model = existing
             } else {
                 let software = load(SoftwareAdjustment.self, forKey: Keys.software(display.persistentKey)) ?? .identity
@@ -82,10 +96,11 @@ final class AppModel {
             }
             model.profile = ICCProfiles.current(for: model.displayID)
             next.append(model)
-            Task { await model.probe() }
+            if key == nil || key == model.id || !displays.contains(where: { $0 === model }) { Task { await model.probe() } }
         }
         displays = next
-        rebaseline()
+        if selectedID == nil { selectedID = next.first?.id }
+        if key == nil { rebaseline() }
     }
 
     /// `--debug-only <name>` limits the app to matching displays, for screenshots.

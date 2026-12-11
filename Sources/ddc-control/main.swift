@@ -114,20 +114,23 @@ do {
         let dump = try DDCDump.decoder.decode(DDCDump.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[1])))
         guard dump.matches(display.identity) else { fail("that file is from \(dump.display.name ?? "another monitor"), not \(display.name)") }
         let caps = try? ddc.capabilities()
-        let report = ddc.restore(dump.restorableState, allowColorDefaults: caps?.supports(.restoreColorDefaults) ?? false)
+        let profile = ProArtProfile(identity: display.identity, capabilities: caps)
+        let report = ddc.restore(dump.restorableState, allowColorDefaults: caps?.supports(.restoreColorDefaults) ?? false, profile: profile)
         for m in report.mismatches { print("NOT restored: \(m.code) wanted \(m.wanted), is \(m.actual.map(String.init) ?? "unreadable")") }
         print(report.succeeded ? "wrote back \(dump.restorableState.values.count) settings" : "some settings were not restored")
         if !report.succeeded { exit(2) }
     case "state":
         guard arguments.count >= 2 else { fail(usage) }
-        let ddc = channel(target())
+        let display = target()
+        let ddc = channel(display)
         let caps = try? ddc.capabilities()
+        let profile = ProArtProfile(identity: display.identity, capabilities: caps)
         switch (arguments[1], arguments.count) {
         case ("show", 2):
-            let state = ddc.captureState { caps?.supports($0) ?? true }
+            let state = ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
             for code in state.values.keys.sorted() { print("\(VCPCode(code)) \(state.values[code]!)") }
         case ("save", 3):
-            let state = ddc.captureState { caps?.supports($0) ?? true }
+            let state = ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
@@ -137,7 +140,7 @@ do {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             let state = try decoder.decode(DisplayState.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[2])))
-            let report = ddc.restore(state, allowColorDefaults: caps?.supports(.restoreColorDefaults) ?? false)
+            let report = ddc.restore(state, allowColorDefaults: caps?.supports(.restoreColorDefaults) ?? false, profile: profile)
             if report.usedColorDefaults { print("gains were refused; sent restore colour defaults (0x08)") }
             if report.succeeded {
                 print("restored all \(state.values.count) settings")

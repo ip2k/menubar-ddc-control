@@ -71,7 +71,14 @@ final class DisplayModel: Identifiable {
         configureChannel()
     }
 
+    var proArt: ProArtProfile? { ProArtProfile(identity: display.identity, capabilities: capabilities) }
+
     func replace(display newDisplay: ExternalDisplay) {
+        rereadTask?.cancel()
+        verifyTasks.values.forEach { $0.cancel() }
+        readings.removeAll()
+        capabilities = nil
+        link = .probing
         display = newDisplay
         configureChannel()
     }
@@ -103,32 +110,43 @@ final class DisplayModel: Identifiable {
         let (caps, brightness) = await Task.detached {
             (try? ddc.capabilities(), try? ddc.readVCP(.brightness))
         }.value
-        guard caps != nil || brightness != nil else {
+        guard display.ddc === ddc else { return }
+        guard caps?.vcp.isEmpty == false || brightness != nil else {
             link = .softwareOnly
             return
         }
         capabilities = caps
         if launchState == nil {
             // Read-only, and before `link` becomes `.hardware`, so nothing can have been written yet.
-            let state = await Task.detached { ddc.captureState { caps?.supports($0) ?? true } }.value
-            launchState = state
-            app?.recordOriginal(state, profile: launchProfile, for: self)
+            let profile = proArt
+            let state = await Task.detached { ddc.captureState(profile: profile) { caps?.supports($0) ?? true } }.value
+            guard display.ddc === ddc else { return }
+            if !state.values.isEmpty {
+                launchState = state
+                app?.recordOriginal(state, profile: launchProfile, for: self)
+            }
         }
         if let brightness { readings[.brightness] = brightness }
         link = .hardware
         message = nil
         await refresh()
         let infoCodes = Self.infoCodes.filter { caps?.supports($0) ?? true }
-        info = await Self.read(infoCodes, from: ddc)
+        let facts = await Self.read(infoCodes, from: ddc)
+        if display.ddc === ddc { info = facts }
     }
 
     /// Re-reads the live controls, keeping values the user changed in the last moment so a
     /// slider being dragged does not jump back.
     func refresh() async {
         guard link == .hardware, let ddc = display.ddc else { return }
-        let codes = Self.liveCodes.filter { code in capabilities.map { $0.vcp.isEmpty || $0.supports(code) } ?? true }
+        let live = Set(Self.liveCodes + (proArt?.settings ?? [])).sorted()
+        let codes = live.filter { code in capabilities.map { $0.vcp.isEmpty || $0.supports(code) } ?? true }
         let fresh = await Self.read(codes, from: ddc)
+        guard display.ddc === ddc else { return }
         let cutoff = Date.now.addingTimeInterval(-1.5)
+        for code in codes where fresh[code] == nil && (editedAt[code] ?? .distantPast) < cutoff {
+            readings[code] = nil
+        }
         for (code, reading) in fresh where (editedAt[code] ?? .distantPast) < cutoff {
             readings[code] = reading
         }
@@ -193,13 +211,19 @@ final class DisplayModel: Identifiable {
 
     func set(_ code: VCPCode, _ value: Int) {
         guard canWrite, !ignoredCodes.contains(code), let ddc = display.ddc else { return }
-        if code == .colorPreset, selectPreset(UInt8(clamping: value)) { return }
-        let clamped = min(max(value, 0), readings[code]?.maximum ?? Int(UInt16.max))
+        if proArt == nil, code == .colorPreset, selectPreset(UInt8(clamping: value)) { return }
+        let clamped: Int
+        if let profile = proArt {
+            guard let reading = readings[code], profile.accepts(code, value: value, reading: reading) else { return }
+            clamped = value
+        } else {
+            clamped = min(max(value, 0), readings[code]?.maximum ?? Int(UInt16.max))
+        }
         readings[code, default: VCPReading(current: clamped, maximum: Int(UInt16.max))].current = clamped
         editedAt[code] = .now
         message = nil
         ddc.enqueueWrite(code, UInt16(clamped))
-        if code == .colorPreset { scheduleReread() }
+        if code == .colorPreset || code == proArt?.preset { scheduleReread() }
         scheduleVerify(code, clamped)
     }
 
@@ -238,10 +262,12 @@ final class DisplayModel: Identifiable {
             try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled,
                   let actual = await Task.detached(operation: { try? ddc.readVCP(code) }).value else { return }
-            guard actual.current != written, readings[code]?.current == written else { return }
+            guard !Task.isCancelled, display.ddc === ddc else { return }
+            let observed = proArt?.settingValue(code, raw: actual.current) ?? actual.current
+            guard observed != written, readings[code]?.current == written else { return }
             readings[code] = actual
             if code == .colorPreset { return }
-            ignoredCodes.insert(code)
+            if proArt == nil { ignoredCodes.insert(code) }
             message = .problem("\(name) ignores changes to \(Self.title(of: code)) over DDC/CI.")
         }
     }
@@ -299,9 +325,10 @@ final class DisplayModel: Identifiable {
         software = targetSoftware
         if targetProfile?.url != profile?.url { app?.assign(targetProfile, to: self) }
         guard link == .hardware, let state, let ddc = display.ddc else { return }
+        let profile = proArt
         let allowColorDefaults = advertises(.restoreColorDefaults)
         runExclusive {
-            let report = await Task.detached { ddc.restore(state, allowColorDefaults: allowColorDefaults) }.value
+            let report = await Task.detached { ddc.restore(state, allowColorDefaults: allowColorDefaults, profile: profile) }.value
             if report.succeeded {
                 self.message = .info("Restored the settings from \(label).")
             } else {
@@ -370,7 +397,8 @@ final class DisplayModel: Identifiable {
 
     func snapshot(named name: String) -> Snapshot {
         var hardware: [UInt8: Int] = [:]
-        for code in Self.snapshotOrder where supports(code) {
+        for code in proArt?.settings ?? Self.snapshotOrder where supports(code) {
+            if proArt != nil { hardware[code.rawValue] = value(code); continue }
             if Self.gainCodes.contains(code), !isUserPresetActive { continue }
             if code == .colorTemperatureRequest, isUserPresetActive { continue }
             hardware[code.rawValue] = value(code)

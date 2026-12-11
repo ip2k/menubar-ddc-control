@@ -42,9 +42,9 @@ public struct RestoreReport: Sendable, Equatable {
 
 extension DDCChannel {
     /// Reads every restorable setting the monitor answers for. Never writes.
-    public func captureState(supported: (VCPCode) -> Bool = { _ in true }) -> DisplayState {
+    public func captureState(profile: ProArtProfile? = nil, supported: (VCPCode) -> Bool = { _ in true }) -> DisplayState {
         var values: [UInt8: Int] = [:]
-        for code in DisplayState.restorableCodes where supported(code) {
+        for code in profile?.settings ?? DisplayState.restorableCodes where supported(code) {
             if let reading = try? readVCP(code) { values[code.rawValue] = reading.current }
         }
         return DisplayState(values: values)
@@ -65,7 +65,8 @@ extension DDCChannel {
     /// (the Xeneon Edge) ignore direct gain writes; their calibrated gains come back only
     /// through "restore colour defaults" (0x08), which is tried when `allowColorDefaults` is set.
     /// Blocking; call off the main thread.
-    public func restore(_ state: DisplayState, allowColorDefaults: Bool) -> RestoreReport {
+    public func restore(_ state: DisplayState, allowColorDefaults: Bool, profile: ProArtProfile? = nil) -> RestoreReport {
+        if let profile { return restoreProArt(state, profile: profile) }
         var report = RestoreReport()
 
         if let preset = state[.colorPreset] {

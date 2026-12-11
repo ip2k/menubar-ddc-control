@@ -12,6 +12,7 @@ struct MenuContent: View {
         VStack(alignment: .leading, spacing: 14) {
             header
             if let model = app.selected {
+                if model.proArt != nil { OpenOSDButton(app: app) }
                 DisplayQuickControls(model: model)
                 RestoreButtons(model: model)
                 snapshotMenu(for: model)
@@ -48,8 +49,9 @@ struct MenuContent: View {
 
     @ViewBuilder private var header: some View {
         HStack(spacing: 8) {
-            if app.displays.count > 1 {
-                Picker("Display", selection: Binding(get: { app.selected?.id }, set: { app.selectedID = $0 })) {
+            if !app.displays.isEmpty {
+                Picker("Display", selection: Binding(get: { app.selected?.id }, set: { app.select($0) })) {
+                    if app.selected == nil { Text("Select display").tag(nil as String?) }
                     ForEach(app.displays) { Text($0.name).tag(Optional($0.id)) }
                 }
                 .labelsHidden()
@@ -57,7 +59,8 @@ struct MenuContent: View {
             } else {
                 Text(app.selected?.name ?? "Menubar DDC Control").font(.headline)
             }
-            Spacer(minLength: 12)
+            RefreshDisplayButton(app: app)
+            Spacer(minLength: 4)
             if let model = app.selected { LinkBadge(link: model.link) }
         }
     }

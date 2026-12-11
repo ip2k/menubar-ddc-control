@@ -36,7 +36,9 @@ struct DisplaysPane: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            List(selection: Binding(get: { app.selected?.id }, set: { app.selectedID = $0 })) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack { Text("Displays"); Spacer(); RefreshDisplayButton(app: app) }.padding(.horizontal)
+            List(selection: Binding(get: { app.selected?.id }, set: { app.select($0) })) {
                 ForEach(app.displays) { model in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(model.name)
@@ -50,6 +52,7 @@ struct DisplaysPane: View {
             .scrollContentBackground(.hidden)
             .background(Theme.surface)
             .foregroundStyle(Theme.text)
+            }
             .frame(width: 200)
             Divider()
             if let model = app.selected {
@@ -73,6 +76,9 @@ struct DisplayDetail: View {
             if let message = model.message {
                 ThemedSection { NoticeLabel(notice: message) }
             }
+            if model.proArt != nil {
+                ThemedSection("Physical menu") { OpenOSDButton(app: app) }
+            }
             switch model.link {
             case .probing:
                 ThemedSection {
@@ -82,7 +88,9 @@ struct DisplayDetail: View {
                     }
                 }
             case .hardware:
-                hardwareSections
+                if let profile = model.proArt {
+                    ProArtSettings(model: model, profile: profile)
+                } else { hardwareSections }
             case .softwareOnly:
                 ThemedSection {
                     Text("This connection doesn't carry DDC/CI, so the monitor's own settings can't be reached. On M1-generation MacBook Pros the built-in HDMI port never passes DDC/CI; connect over USB-C or DisplayPort to use hardware controls.")
@@ -106,6 +114,7 @@ struct DisplayDetail: View {
         .formStyle(.grouped)
         .themedForm()
         .task(id: model.id) { await model.refresh() }
+        .id(model.id)
         .fileImporter(isPresented: $importsProfile, allowedContentTypes: [UTType(filenameExtension: "icc") ?? .data, UTType(filenameExtension: "icm") ?? .data]) { result in
             if case .success(let url) = result {
                 let accessing = url.startAccessingSecurityScopedResource()
@@ -383,9 +392,9 @@ struct DebugSection: View {
                 }
             }
         } header: {
-            Text("Debug")
+            Text(model.proArt == nil ? "Debug" : "ProArt backup and restore")
         } footer: {
-            FooterText("Reading changes nothing. Loading a file writes back only the settings marked ✓ (preset, gains, brightness, contrast, sharpness, menu language) in the same verified order as Restore, and only onto the same monitor model. Read-only values such as the refresh rate are recorded for reference.")
+            if model.proArt != nil { FooterText("Read all advertised controls and save a JSON backup. Restore applies the supported settings and checks each reply. Commands and diagnostic values are for reference.") } else { FooterText("Reading changes nothing. Loading a file writes back only the settings marked ✓ (preset, gains, brightness, contrast, sharpness, menu language) in the same verified order as Restore, and only onto the same monitor model. Read-only values such as the refresh rate are recorded for reference.") }
         }
         .confirmationDialog(pendingLoad.map { "Write \($0.restorableState.values.count) settings to \(model.name)?" } ?? "",
                             isPresented: Binding(get: { pendingLoad != nil }, set: { if !$0 { pendingLoad = nil } })) {
