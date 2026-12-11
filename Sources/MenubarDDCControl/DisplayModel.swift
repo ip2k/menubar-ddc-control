@@ -354,7 +354,7 @@ final class DisplayModel: Identifiable {
         let caps = capabilities
         runExclusive {
             _ = await Task.detached { ddc.resetToFactoryDefaults(capabilities: caps) }.value
-            self.message = .info("Reset to factory defaults. Restore Previous Values undoes this.")
+            self.message = .info("Factory reset requested. Restore Previous Values can reapply settings captured at launch.")
         }
     }
 

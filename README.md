@@ -51,10 +51,10 @@ on top of your colour profile's calibration, and unticking the box switches them
   <img src="docs/images/popover-gpu.png" width="340" alt="The popover with Adjust colours using GPU ticked, showing the fine white point with D50, D65, D75 and D93 marks, the green–magenta tint, gamma and RGB balance">
 </p>
 
-**A way back, always.**
+**Back up and restore settings.**
 - When the app starts, it reads every monitor's settings, without changing anything, before it
   allows a single write.
-- **Restore Previous Values** puts everything back as it was: monitor settings, colour profile
+- **Restore Previous Values** reapplies the captured monitor settings, colour profile
   and GPU adjustments. It then reads each value back and names any the monitor refused.
 - **Reset Values to Factory Defaults** asks for a second click first.
 - A copy of each monitor's settings from the first time the app saw it is kept too.

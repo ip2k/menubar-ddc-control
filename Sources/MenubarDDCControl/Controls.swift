@@ -350,12 +350,12 @@ struct RestoreButtons: View {
                     .frame(maxWidth: .infinity)
             }
             .disabled(model.isBusy || !model.differsFromLaunch)
-            .help("Put everything back as it was before Menubar DDC Control started")
+            .help("Reapply the monitor settings and colour profile captured at launch")
 
             if model.link == .hardware {
                 if confirmsReset {
                     HStack(spacing: 8) {
-                        Text("Reset every monitor setting?")
+                        Text("Reset the monitor to factory defaults?")
                             .font(.callout)
                         Spacer(minLength: 8)
                         Button("Cancel") { confirmsReset = false }
