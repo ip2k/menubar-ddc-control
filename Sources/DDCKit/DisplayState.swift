@@ -42,22 +42,23 @@ public struct RestoreReport: Sendable, Equatable {
 }
 
 extension DDCChannel {
-    /// Reads every restorable setting the monitor answers for. Never writes.
-    public func captureState(profile: ProArtProfile? = nil, supported: (VCPCode) -> Bool = { _ in true }) -> DisplayState {
-        var values: [UInt8: Int] = [:]
-        for code in profile?.settings ?? DisplayState.restorableCodes where supported(code) {
-            if let reading = try? readVCP(code) { values[code.rawValue] = reading.current }
-        }
-        return DisplayState(values: values)
+    /// Reads every restorable setting. Never writes. Throws if the read was cut short; `missing`
+    /// lists the settings the monitor gave no value for, which depends on its current mode.
+    public func captureState(profile: ProArtProfile? = nil, supported: (VCPCode) -> Bool = { _ in true }) throws -> (state: DisplayState, missing: [VCPCode]) {
+        let reading = readAll((profile?.settings ?? DisplayState.restorableCodes).filter(supported))
+        guard reading.isComplete else { throw DDCError.incomplete }
+        let values = reading.values.map { ($0.key.rawValue, $0.value.current) }
+        return (DisplayState(values: Dictionary(uniqueKeysWithValues: values)), reading.unanswered.sorted())
     }
 
     private func current(_ code: VCPCode) -> Int? { try? readVCP(code).current }
 
-    /// Writes `value` unless it is already set, then reads it back.
+    /// Writes `value` unless it is already set, then reads it back. A setting that cannot be read
+    /// is not written.
     private func writeVerified(_ code: VCPCode, _ value: Int, settle: TimeInterval = 0.3) -> Bool {
-        if current(code) == value { return true }
-        guard (try? writeVCP(code, UInt16(clamping: value))) != nil else { return false }
-        Thread.sleep(forTimeInterval: settle)
+        guard let now = current(code) else { return false }
+        if now == value { return true }
+        guard (try? writeVCP(code, UInt16(clamping: value), settle: settle)) != nil else { return false }
         return current(code) == value
     }
 
@@ -67,6 +68,7 @@ extension DDCChannel {
     /// through "restore colour defaults" (0x08), which is tried when `allowColorDefaults` is set.
     /// Blocking; call off the main thread.
     public func restore(_ state: DisplayState, allowColorDefaults: Bool, profile: ProArtProfile? = nil) -> RestoreReport {
+        waitForOSD()
         if let profile { return restoreProArt(state, profile: profile) }
         var report = RestoreReport()
 
@@ -83,10 +85,11 @@ extension DDCChannel {
         let gainsMatch = { gains.allSatisfy { self.current($0) == state[$0] } }
         if !gainsMatch() {
             for code in gains { _ = writeVerified(code, state[code]!) }
-            if !gainsMatch(), allowColorDefaults {
+            // Only for gains seen to be wrong: one that cannot be read may be right.
+            let found = gains.map { current($0) }
+            if allowColorDefaults, !found.contains(nil), zip(gains, found).contains(where: { state[$0] != $1 }) {
                 _ = try? writeVCP(.restoreColorDefaults, 1)
                 report.usedColorDefaults = true
-                Thread.sleep(forTimeInterval: 2.5)
                 if let preset = state[.colorPreset] { _ = writeVerified(.colorPreset, preset, settle: 1.0) }
             }
         }
@@ -95,7 +98,8 @@ extension DDCChannel {
             if let value = state[code] { _ = writeVerified(code, value) }
         }
 
-        let final = captureState { state[$0] != nil }
+        let final = DisplayState(values: Dictionary(uniqueKeysWithValues: DisplayState.restorableCodes
+            .filter { state[$0] != nil }.compactMap { code in current(code).map { (code.rawValue, $0) } }))
         report.final = final
         for code in state.values.keys.sorted().map({ VCPCode($0) }) where final[code] != state[code] {
             if code == .colorTemperatureRequest, userPreset { continue }
@@ -105,18 +109,19 @@ extension DDCChannel {
     }
 
     /// MCCS factory reset (0x04) followed by restore colour defaults (0x08), which on the Xeneon
-    /// Edge is what brings back its factory-calibrated gains. Returns the settings afterwards.
+    /// Edge is what brings back its factory-calibrated gains. Throws if a command failed, but
+    /// always tries both: the first may have worked all the same, and the second puts the gains right.
     /// Blocking; call off the main thread.
-    public func resetToFactoryDefaults(capabilities: Capabilities?) -> DisplayState {
+    public func resetToFactoryDefaults(capabilities: Capabilities?) throws {
         let advertises = { (code: VCPCode) in capabilities?.supports(code) ?? true }
+        var failure: Error?
+        waitForOSD()
         if advertises(.restoreFactoryDefaults) {
-            _ = try? writeVCP(.restoreFactoryDefaults, 1)
-            Thread.sleep(forTimeInterval: 3)
+            do { try writeVCP(.restoreFactoryDefaults, 1, settle: 3) } catch { failure = error }
         }
         if advertises(.restoreColorDefaults) {
-            _ = try? writeVCP(.restoreColorDefaults, 1)
-            Thread.sleep(forTimeInterval: 2.5)
+            do { try writeVCP(.restoreColorDefaults, 1) } catch { failure = failure ?? error }
         }
-        return captureState { capabilities?.supports($0) ?? true }
+        if let failure { throw failure }
     }
 }

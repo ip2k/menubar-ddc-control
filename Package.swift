@@ -16,6 +16,6 @@ let package = Package(
         ),
         .executableTarget(name: "MenubarDDCControl", dependencies: ["DDCKit"]),
         .executableTarget(name: "ddc-control", dependencies: ["DDCKit"]),
-        .testTarget(name: "DDCKitTests", dependencies: ["DDCKit"]),
+        .testTarget(name: "DDCKitTests", dependencies: ["DDCKit", "MenubarDDCControl"]),
     ]
 )

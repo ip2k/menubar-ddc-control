@@ -18,7 +18,13 @@ Multiple ProArt monitors were tested over Thunderbolt and HDMI, including the PA
 
 Select **PA27USD** or **PA32QCV** in the menu bar or in **Settings → Displays**. The arrow beside the display selector lists the currently connected monitors again and opens a fresh connection to the selection.
 
-Choose **Show OSD Remote…**, then **Open Menu**. Arrow keys navigate, Return selects, Esc goes back one level and **X** exits the OSD. The remote window must be active for these keys. **Global open shortcut** lets you record a different shortcut. The remote shows both the last request and whether the monitor answered a settings query. The physical menu is the confirmation for an OSD key.
+Choose **Show OSD Remote…**, then **Open Menu**. Arrow keys navigate (hold one to repeat it), Return selects, Esc goes back one level and **X** exits the OSD. The remote window must be active for these keys. **Global open shortcut** lets you record a different shortcut. The remote shows both the last request and whether the monitor answered a settings query. The physical menu is the confirmation for an OSD key.
+
+If a monitor's menu freezes, switch the monitor off and on at its power switch and click Refresh. Avoid running other DDC software, such as ASUS DisplayWidget Center, at the same time: it does not know when this app is using the connection. The messages leading up to a freeze can be saved with:
+
+```sh
+log show --last 1h --info --predicate 'subsystem == "com.ip2k.DDCKit"' > ddc-log.txt
+```
 
 **ProArt monitor settings** uses the selected panel’s advertised controls and ranges. Picture controls include the ProArt preset, gamma, white balance, input and available PIP/PBP settings. Some vendor-specific values use numeric labels. Modes can restrict which controls answer or accept writes.
 

@@ -66,3 +66,15 @@ Use an explicit profile for each supported family. Filter editable registers by 
 ## 2026-12-11 · Public ProArt release
 
 Release 0.4.0 adds the ProArt controls and read-only PA27USD firmware identification. Firmware installation stays with the ASUS Windows updater. The release workflow builds the public disk image and publishes its digest to the Homebrew cask.
+
+## 2026-12-14 · One paced path to the bus
+
+Every message goes through `DDCBus`, which validates it, keeps the minimum gap, logs it and stops after repeated failures. Gaps are stored per display as a "not before" time in the shared lock file, because the monitor sees messages from any connection or process alike. The alternative, more sleeps in callers, is what left the gap after replies out.
+
+A monitor that fails three exchanges in a row is left alone for 30 s, doubling to 5 minutes. Null messages count as answers, since the PA32QCV leaves three neighbouring advertised codes unanswered.
+
+After each OSD key the app asks for the brightness and waits for a valid reply before the next key. This limits a held arrow to about five steps a second, where blind presses could reach fifteen. The slower rate was chosen because a freeze costs a power cycle. Loosen it only after watching real monitors.
+
+Held arrows are repeated single presses with one in flight. The monitor's own joystick switches to steps of ten in firmware, which DDC cannot trigger. Writing the value directly while the menu shows it was not attempted: the app cannot see which item is selected.
+
+When a code gets no usable reply, the app asks the monitor something it has answered before. If that works, the fault is the code's: it gets a second chance and is written off after two reads in a row without a value. If it does not, the monitor is in trouble and the read stops. The first version judged each failed read by itself. Review showed that it took healthy monitors for frozen ones and saved partial states, in several different ways. The control question alternates between codes, as a frozen monitor could repeat its last good reply.

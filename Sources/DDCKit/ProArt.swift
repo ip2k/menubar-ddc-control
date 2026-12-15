@@ -164,8 +164,7 @@ extension DDCChannel {
     /// A fresh read is required before each restore write. Imported files cannot grant write access.
     func restoreProArt(_ state: DisplayState, profile: ProArtProfile) -> RestoreReport {
         profile.restore(state, read: readVCP) { code, value in
-            try writeVCP(code, UInt16(value))
-            Thread.sleep(forTimeInterval: code == profile.preset ? 1 : 0.25)
+            try writeVCP(code, UInt16(value), settle: 0.25)
         }
     }
 }

@@ -97,3 +97,46 @@ Serena resolved symbols in this checkout. Rarefaction was rooted in the adjacent
 The PA27USD and PA32QCV support the ASUS OSD command family at VCP EB. The remote targets the selected EDID, and a successful transport write only confirms submission. The PA27USD answered firmware query FF with maximum 101 and current 48. The ASUS SDK interprets those words as scaler revision MCM101 and panel ID, respectively. The PA32QCV firmware encoding was not verified.
 
 Static analysis with REA and Hopper found that the MCM103 Windows package configures two update stages. The calibration controller enters a USB HID bootloader and receives B00160. The scaler enters a separate mode and receives MCM103 over a USB SCSI interface identified as GCREADER. The additional hub and power-delivery plug-ins in the archive are outside this release's active configuration. Normal-mode USB enumeration cannot establish access to either update interface. Firmware reporting only issues a Get VCP request. Snapshots contain DDC settings and exclude calibration tables and firmware. [ASUS package](https://dlcdnets.asus.com/pub/ASUS/LCD%20Monitors/PA27USD/ASUS_PA27USD_MCM103_OnekeyUpdate_Windows.zip?model=PA27USD) · [Related scaler transport verified on the XG27UCG under Linux](https://github.com/iCoRe12/xg27ucg-linux-updater/blob/main/FLASH-RESULT-2026-07-12.md)
+
+## 2026-12-14 · ProArt menus freezing
+
+The owner reported that the PA32QCV and PA27USD menus sometimes freeze, with visual glitches, until the monitor is power-cycled. No freeze was reproduced and no monitor was probed during this work. The findings come from the source, the DDC/CI 1.1 text, other implementations and static analysis of ASUS DisplayWidget Center 1.5.3.
+
+The first two freezes (PA27USD, 2026-12-11, about 19:20 UTC) came before this app had ProArt code. A standalone remote was in use that sent OSD keys at least 50 ms apart, with no bulk reads, and read replies at offset 0. So none of the 0.4.1 faults below is necessary for a freeze, and blind key presses are the leading suspect. The owner also thought a calibration might have been running.
+
+Replies read while that monitor was frozen:
+
+```
+7C 82 01 3A B5 FF 9D 37 B3 63 23
+7C 84 03 3A B5 FF 9D 37 B3 63 23
+7C 82 01 6E A3 4E F9 AB 2F 9A 2D
+```
+
+`82 01` and `84 03` are the headers of our own Get and Set requests; a reply starts `6E 88 02`. IOKit reported success each time. The likely reading is that the I2C hardware still took messages into a buffer that the firmware had stopped processing. It is an inference: no bus capture was made.
+
+What release 0.4.1 did:
+
+- It sent the next request directly after a good reply. DDC/CI asks for 50 ms, and lets a display use one buffer for requests and replies.
+- It read replies with `IOAVServiceReadI2C` offset 0x51. ASUS's library passes 0 (VCPLibrary 0x8E9C and 0x9A7C). What a non-zero offset puts on the wire was not measured.
+- It read every setting twice on connecting, plus about 30 capabilities fragments, one second after each display change or wake.
+- **Read All DDC Values** sent Get requests for advertised command codes (04, 05, 08, 0F, EB, EC).
+- It retried three times per code, for every code, however long the monitor had been answering with garbage.
+- Its lock file was in the temporary directory, which macOS purges after some days. A process started later would lock another file.
+
+ASUS's library waits 50 ms after each write, reads 11 bytes (38 for capabilities), and holds one lock per process. Its CaliContrO dial plug-in repeats the Up and Down commands after 0.4 s at a configurable interval, so repeated single presses are normal for this firmware. The command list has no press-and-hold.
+
+Light Illusion users report the same symptom on a PA27USD with calibration software and no known cause: the menu and its power button freeze until the mains switch is used. Firmware may therefore be part of it.
+
+## 2026-12-15 · Trial on real monitors
+
+The owner tried a build of 603b9e4 on a PA27USD and a PA32QCV: menu keys, held arrows, Read All, sleep and wake. Nothing froze. The log has 610 messages, of which 157 were menu keys and 117 of those held repeats, 0.19 s apart (median), or about five a second.
+
+42 replies were unusable. All but three came straight after a key, about 120 ms later, and every exchange but one had its answer by the third attempt. The last one was answered for another code. What the monitors sent while they were not ready:
+
+```
+PA32QCV  6E 83 04 00 00 B9 | 00 64 00 50 92     valid three-byte frame, then the tail of an older reply
+PA32QCV  29 00 B8 61 73 73 65 74 5F 65 65       text from its capabilities buffer
+PA27USD  6E 80 BE | 00 E6 D2 D0 A4 0A F9 AB     null message, then the bytes also seen when it was frozen
+```
+
+So both monitors need well over 100 ms after some keys, and show buffer contents meanwhile. Keys sent blind every 50 ms would have arrived in that state. This fits the blind-key explanation and the visual glitches, but it does not prove it: one trial without a freeze is not a measurement of how often they happened before.

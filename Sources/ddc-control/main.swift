@@ -93,9 +93,14 @@ do {
         print("\(reading.current) (max \(reading.maximum))")
     case "set":
         guard arguments.count == 3, let value = UInt16(arguments[2]) else { fail(usage) }
-        let ddc = channel(target())
+        let display = target()
+        let ddc = channel(display)
         let code = parseCode(arguments[1])
-        try ddc.writeVCP(code, value)
+        try ddc.writeChecked(code, value, identity: display.identity, capabilities: ddc.capabilities())
+        guard DDCChannel.isReadable(code) else {
+            print("\(code) sent")
+            break
+        }
         let reading = try ddc.readVCP(code)
         print("\(code) now \(reading.current) (max \(reading.maximum))")
     case "profiles":
@@ -114,7 +119,7 @@ do {
         let caps = try? ddc.capabilities()
         let profile = ProArtProfile(identity: display.identity, capabilities: caps)
         if profile != nil && caps?.vcp.isEmpty != false { fail("No valid ProArt capabilities reply; backup unavailable.") }
-        let dump = ddc.dump(identity: display.identity, capabilities: caps)
+        let dump = try ddc.dump(identity: display.identity, capabilities: caps)
         guard !dump.values.isEmpty else { fail("No verified readings to back up.") }
         let data = try DDCDump.encoder.encode(dump)
         if arguments.count == 2 {
@@ -143,10 +148,11 @@ do {
         let profile = ProArtProfile(identity: display.identity, capabilities: caps)
         switch (arguments[1], arguments.count) {
         case ("show", 2):
-            let state = ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
+            let (state, missing) = try ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
             for code in state.values.keys.sorted() { print("\(VCPCode(code)) \(state.values[code]!)") }
+            for code in missing { print("\(code) no answer") }
         case ("save", 3):
-            var state = ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
+            var (state, missing) = try ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
             guard !state.values.isEmpty else { fail("No verified readings to back up.") }
             state.displayKey = display.persistentKey
             let encoder = JSONEncoder()
@@ -154,6 +160,7 @@ do {
             encoder.dateEncodingStrategy = .iso8601
             try encoder.encode(state).write(to: URL(fileURLWithPath: arguments[2]), options: .atomic)
             print("saved \(state.values.count) settings")
+            if !missing.isEmpty { print("not saved, no answer: \(missing.map(\.description).joined(separator: ", "))") }
         case ("restore", 3):
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601

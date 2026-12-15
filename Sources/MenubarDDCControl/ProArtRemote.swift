@@ -8,8 +8,9 @@ final class ProArtRemote {
     @ObservationIgnored private var window: NSWindow?
     @ObservationIgnored private var keyMonitor: Any?
     @ObservationIgnored private let shortcut = GlobalShortcut()
-    @ObservationIgnored private let bus = DispatchQueue(label: "MenubarDDCControl.OSD")
-    @ObservationIgnored private var session = Operation()
+    @ObservationIgnored private var keys = OSDKeySequence()
+    @ObservationIgnored private var repeatTask: Task<Void, Never>?
+    @ObservationIgnored private var resignObserver: NSObjectProtocol?
     var recording = false
     var shortcutTitle = "Set Shortcut…"
     var feedback = ""
@@ -37,7 +38,11 @@ final class ProArtRemote {
             panel.isReleasedWhenClosed = false
             panel.center()
             window = panel
-            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            // A key released while another window is in front never reports its key-up here.
+            resignObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.keys.stop() }
+            }
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
                 guard let self, let window = self.window, window.isKeyWindow,
                       event.window === window else { return event }
                 return self.handle(event)
@@ -50,30 +55,71 @@ final class ProArtRemote {
     }
 
     func invalidateConnection() {
-        session.cancel()
-        session = Operation()
+        keys.stop()
+        repeatTask?.cancel()
         feedback = ""
     }
 
-    func send(_ command: OSDCommand) {
-        guard let model = app?.selected, model.proArt != nil, let channel = model.display.ddc,
-              !model.isBusy else { return }
-        let session = self.session
-        bus.async { [weak self] in
-            guard !session.isCancelled else { return }
-            let message: String
-            do {
-                try channel.writeVCP(VCPCode(0xeb), command.rawValue)
-                message = "\(command.title) requested."
-            } catch { message = "DDC write failed: \(error)" }
-            Task { @MainActor [weak self] in
-                guard self?.app?.selected === model, model.display.ddc === channel else { return }
-                self?.feedback = message
+    /// Whether the selected monitor is a ProArt that is answering and free.
+    var isReady: Bool {
+        guard let model = app?.selected else { return false }
+        return model.proArt != nil && model.link == .hardware && !model.isBusy
+    }
+
+    func send(_ command: OSDCommand, held: Bool = false) {
+        guard isReady else { return }
+        perform(keys.press(command, held: held))
+    }
+
+    /// For the on-screen arrows, which repeat by themselves while the mouse button is down.
+    func sendRepeating(_ command: OSDCommand) {
+        guard isReady else { return }
+        perform(keys.pressRepeating(command))
+    }
+
+    private func release(_ command: OSDCommand) { keys.release(command) }
+
+    private func perform(_ command: OSDCommand?) {
+        guard let command else { return }
+        repeatTask?.cancel()
+        guard isReady, let model = app?.selected, let channel = model.display.ddc else {
+            finish(.idle, sent: false)
+            return
+        }
+        Task {
+            let failure: Error? = await Task.detached {
+                do { try channel.press(command); return nil } catch { return error }
+            }.value
+            let isCurrent = app?.selected === model && model.display.ddc === channel
+            if isCurrent, channel.restRemaining != nil { model.stopUsingHardware() }
+            if isCurrent { feedback = failure.map { "\(command.title) was not confirmed: \($0)." } ?? "\(command.title): the monitor answered." }
+            finish(nil, sent: failure == nil && isCurrent)
+        }
+    }
+
+    private func finish(_ forced: OSDKeySequence.Next?, sent: Bool) {
+        let next = keys.sent(successfully: sent)
+        switch forced ?? next {
+        case .send(let command): perform(command)
+        case .idle: break
+        case .wait(let milliseconds):
+            repeatTask = Task {
+                try? await Task.sleep(for: .milliseconds(milliseconds))
+                guard !Task.isCancelled else { return }
+                perform(keys.repeatDue())
             }
         }
     }
 
+    private static let keyCommands: [UInt16: OSDCommand] = [
+        46: .open, 7: .exit, 53: .back, 51: .back, 36: .select, 76: .select, 123: .left, 124: .right, 125: .down, 126: .up,
+    ]
+
     private func handle(_ event: NSEvent) -> NSEvent? {
+        if event.type == .keyUp {
+            if let command = Self.keyCommands[event.keyCode] { release(command) }
+            return event
+        }
         if recording {
             if event.keyCode == 53 { recording = false; return nil }
             guard let choice = Shortcut(event: event), shortcut.install(choice) else {
@@ -87,10 +133,8 @@ final class ProArtRemote {
             return nil
         }
         guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return event }
-        let keys: [UInt16: OSDCommand] = [46: .open, 7: .exit, 53: .back, 51: .back, 36: .select,
-                                          76: .select, 123: .left, 124: .right, 125: .down, 126: .up]
-        guard let command = keys[event.keyCode] else { return event }
-        if !event.isARepeat { send(command) }
+        guard let command = Self.keyCommands[event.keyCode] else { return event }
+        if !event.isARepeat { send(command, held: true) }
         return nil
     }
 }
@@ -108,10 +152,12 @@ private struct ProArtPad: View {
     @Bindable var remote: ProArtRemote
 
     private func key(_ command: OSDCommand, _ symbol: String) -> some View {
-        Button { remote.send(command) } label: {
+        Button { OSDKeySequence.canHold(command) ? remote.sendRepeating(command) : remote.send(command) } label: {
             Image(systemName: symbol).frame(width: 44, height: 32)
         }
-        .accessibilityLabel(command.title).help(command.title)
+        .buttonRepeatBehavior(OSDKeySequence.canHold(command) ? .enabled : .disabled)
+        .accessibilityLabel(command.title)
+        .help(OSDKeySequence.canHold(command) ? "\(command.title) (hold to repeat)" : command.title)
     }
 
     var body: some View {
@@ -138,7 +184,7 @@ private struct ProArtPad: View {
                     Button("Exit OSD (X)") { remote.send(.exit) }
                 }
             }
-            .disabled(app.selected?.proArt == nil || app.selected?.display.ddc == nil || app.selected?.isBusy == true)
+            .disabled(!remote.isReady)
             HStack {
                 Text("Global open shortcut")
                 Spacer()

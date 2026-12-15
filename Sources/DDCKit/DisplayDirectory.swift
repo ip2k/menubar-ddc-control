@@ -22,6 +22,14 @@ public struct ExternalDisplay: Identifiable, Sendable {
 }
 
 public enum DisplayDirectory {
+    /// Changes when a display or its connection does. Reads only the registry, nothing from the monitors.
+    public static func connections() -> Set<UInt64> {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
+        return IOAV.serviceIDs().union(ids.prefix(Int(count)).map(UInt64.init))
+    }
+
     /// The online external displays, Xeneon Edge first.
     public static func externalDisplays() -> [ExternalDisplay] {
         var count: UInt32 = 0
@@ -43,7 +51,7 @@ public enum DisplayDirectory {
                 return ExternalDisplay(id: id, identity: screen, ddc: nil, sharesIdentity: duplicate)
             }
             let match = services[index]
-            return ExternalDisplay(id: id, identity: match.identity, ddc: DDCChannel(service: match.service, label: "\(id)"))
+            return ExternalDisplay(id: id, identity: match.identity, ddc: DDCChannel(service: match.service, identity: match.identity, label: "\(id)"))
         }
         return displays.sorted { $0.isXeneonEdge && !$1.isXeneonEdge }
     }

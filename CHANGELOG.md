@@ -5,6 +5,39 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
+### Added
+
+- Hold an arrow key, or an arrow button in the OSD remote, to repeat it. It starts after a third of a second and
+  then goes as fast as the monitor confirms each step, about five a second on a PA27USD and a PA32QCV. Letting go stops it.
+
+### Changed
+
+- All DDC/CI traffic is slower, checked and spaced, to avoid the conditions suspected of freezing the on-screen
+  menu of ASUS ProArt monitors. A trial of a pre-release build on a PA27USD and a PA32QCV had no freezes. The cause is not proven, so please report any that still happen.
+  - After each key of the OSD remote, the monitor must answer a harmless question before the next key is sent.
+    A frozen menu is noticed after one key.
+  - Every message keeps a minimum gap from the one before it, including across reconnects and between the app and
+    `ddc-control`. Previously a request could follow a reply immediately.
+  - Replies are read the way ASUS's own software reads them.
+  - Replies with the wrong length or result code are rejected, as are malformed or unknown outgoing messages.
+  - Reset, calibration and menu commands are never read, not even by **Read All DDC Values**.
+  - After three failed exchanges, or one that shows a frozen monitor, the app leaves the monitor alone for 30 seconds or more and says so.
+    It must then answer a read before anything is written to it.
+    While connecting, the app asks again by itself up to three times.
+  - One setting without a usable reply no longer counts against the monitor if it still answers for another.
+  - Bulk reads, restores and resets hold off for five seconds after a menu key, or two after Exit. Nothing is sent while the displays sleep.
+  - Monitors are scanned again only when a display or its connection changed. Previously a change in HDR
+    brightness was enough to read everything from every monitor.
+  - Opening the menu bar popover reads only the settings it shows. A reconnect no longer reads the capabilities again.
+  - While a slider is dragged, the monitor must answer after every five changes.
+- `ddc-control set` accepts only advertised codes, and only values the monitor currently allows.
+- Backups and snapshots are not saved if the monitor stops answering part-way. Settings it gives no value for in its
+  current mode are listed. Reconnecting no longer interrupts a restore.
+- The OSD remote is available once the monitor has answered.
+- Bus traffic is in the system log, so a freeze can be investigated afterwards (see the README).
+
 ## [0.4.1] - 2026-12-11
 
 - GitHub and Homebrew distribute the same Developer ID–signed, Apple-notarized disk image. The app includes a signed CLI and a stapled notarization ticket for offline verification.

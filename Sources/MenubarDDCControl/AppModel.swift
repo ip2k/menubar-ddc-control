@@ -20,6 +20,10 @@ final class AppModel {
     @ObservationIgnored private var baselines: [CGDirectDisplayID: GammaRamp] = [:]
     /// Whether this process has changed any gamma table; until then nothing needs restoring.
     @ObservationIgnored private var gammaTouched = false
+    @ObservationIgnored private var screensAsleep = false
+    /// The channels were closed for sleep, so the next scan must open new ones.
+    @ObservationIgnored private var needsReconnect = false
+    @ObservationIgnored private var connections: Set<UInt64> = []
     @ObservationIgnored private var rescanTask: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
@@ -51,8 +55,15 @@ final class AppModel {
         observers.append(center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.scheduleRescan() }
         })
-        observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.scheduleRescan() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        observers.append(workspace.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.screensSlept() }
+        })
+        observers.append(workspace.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.screensAsleep = false
+                self?.scheduleRescan()
+            }
         })
     }
 
@@ -62,13 +73,27 @@ final class AppModel {
 
     // MARK: Displays
 
+    /// Nothing is sent to a sleeping monitor; waking reconnects.
+    private func screensSlept() {
+        screensAsleep = true
+        needsReconnect = true
+        rescanTask?.cancel()
+        remote.invalidateConnection()
+        for model in displays { model.suspend() }
+    }
+
     func scheduleRescan() {
         rescanTask?.cancel()
+        guard !screensAsleep else { return }
         rescanTask = Task {
-            // Display changes arrive in bursts; wait for the last one.
-            try? await Task.sleep(for: .seconds(1))
+            // Display changes arrive in bursts, and a monitor that is syncing to a new mode
+            // should not be asked for dozens of settings meanwhile.
+            try? await Task.sleep(for: .seconds(3))
+            while displays.contains(where: \.isBusy), !Task.isCancelled { try? await Task.sleep(for: .seconds(1)) }
             guard !Task.isCancelled else { return }
-            rescan()
+            // macOS posts the same notification when HDR headroom changes, which can be many times
+            // a minute. Only a real change is a reason to talk to the monitors.
+            if !needsReconnect, DisplayDirectory.connections() == connections { rebaseline() } else { rescan() }
         }
     }
 
@@ -86,21 +111,38 @@ final class AppModel {
     }
 
     func rescan(reconnecting key: String? = nil) {
+        // Replacing a connection would cut a restore or reset off half-way.
+        if displays.contains(where: { $0.isBusy && (key == nil || key == $0.id) }) {
+            if key == nil {
+                needsReconnect = true
+                scheduleRescan()
+            }
+            return
+        }
         remote.invalidateConnection()
+        if key == nil {
+            connections = DisplayDirectory.connections()
+            needsReconnect = false
+        }
         var next: [DisplayModel] = []
         for display in DisplayDirectory.externalDisplays() where Self.debugShows(display) {
             let model: DisplayModel
             if let existing = displays.first(where: { $0.id == display.persistentKey }) {
                 if key == nil || key == existing.id { existing.replace(display: display) }
+                // Asked for, or a real change of connection: one careful attempt even if it was being rested.
+                if key == nil || key == existing.id { display.ddc?.reconnect() }
                 model = existing
             } else {
                 let software = load(SoftwareAdjustment.self, forKey: Keys.software(display.persistentKey)) ?? .identity
+                // It may have been power-cycled after it stopped answering.
+                display.ddc?.reconnect()
                 model = DisplayModel(display: display, name: Self.screenName(display.id) ?? display.name, software: software, app: self)
             }
             model.profile = ICCProfiles.current(for: model.displayID)
             next.append(model)
             if key == nil || key == model.id || !displays.contains(where: { $0 === model }) { Task { await model.probe() } }
         }
+        for gone in displays where !next.contains(where: { $0 === gone }) { gone.display.ddc?.invalidate() }
         displays = next
         if selectedID == nil { selectedID = next.first?.id }
         if key == nil { rebaseline() }
