@@ -127,7 +127,11 @@ public enum DDCProtocol {
     }
 
     /// "Nothing to report": the display is alive but busy, or does not know the code.
-    static func isNullMessage(_ reply: [UInt8]) -> Bool { payload(ofReply: reply)?.isEmpty == true }
+    /// The PA32QCV also says so with `6E 83 04 00 00 B9`, for a moment after a menu key.
+    static func isNullMessage(_ reply: [UInt8]) -> Bool {
+        guard let payload = payload(ofReply: reply) else { return false }
+        return payload.isEmpty || payload == [0x04, 0, 0]
+    }
 
     /// The display handed back a request, such as `7C 82 01 …` or `7C 84 03 …`, where a reply belongs.
     /// A frozen PA27USD did this on 2026-12-11: its I2C hardware still acknowledged messages, but

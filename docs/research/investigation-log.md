@@ -126,3 +126,17 @@ What release 0.4.1 did:
 ASUS's library waits 50 ms after each write, reads 11 bytes (38 for capabilities), and holds one lock per process. Its CaliContrO dial plug-in repeats the Up and Down commands after 0.4 s at a configurable interval, so repeated single presses are normal for this firmware. The command list has no press-and-hold.
 
 Light Illusion users report the same symptom on a PA27USD with calibration software and no known cause: the menu and its power button freeze until the mains switch is used. Firmware may therefore be part of it.
+
+## 2026-12-15 · Trial on real monitors
+
+The owner tried a build of 603b9e4 on a PA27USD and a PA32QCV: menu keys, held arrows, Read All, sleep and wake. Nothing froze. The log has 610 messages, of which 157 were menu keys and 117 of those held repeats, 0.19 s apart (median), or about five a second.
+
+42 replies were unusable. All but three came straight after a key, about 120 ms later, and every exchange but one had its answer by the third attempt. The last one was answered for another code. What the monitors sent while they were not ready:
+
+```
+PA32QCV  6E 83 04 00 00 B9 | 00 64 00 50 92     valid three-byte frame, then the tail of an older reply
+PA32QCV  29 00 B8 61 73 73 65 74 5F 65 65       text from its capabilities buffer
+PA27USD  6E 80 BE | 00 E6 D2 D0 A4 0A F9 AB     null message, then the bytes also seen when it was frozen
+```
+
+So both monitors need well over 100 ms after some keys, and show buffer contents meanwhile. Keys sent blind every 50 ms would have arrived in that state. This fits the blind-key explanation and the visual glitches, but it does not prove it: one trial without a freeze is not a measurement of how often they happened before.

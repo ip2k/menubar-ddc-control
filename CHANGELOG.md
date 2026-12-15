@@ -5,15 +5,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
 ### Added
 
 - Hold an arrow key, or an arrow button in the OSD remote, to repeat it. It starts after a third of a second and
-  then goes as fast as the monitor confirms each step, about six a second at best. Letting go stops it.
+  then goes as fast as the monitor confirms each step, about five a second on a PA27USD and a PA32QCV. Letting go stops it.
 
 ### Changed
 
 - All DDC/CI traffic is slower, checked and spaced, to avoid the conditions suspected of freezing the on-screen
-  menu of ASUS ProArt monitors. The cause of the freezes is not proven, so please report any that still happen.
+  menu of ASUS ProArt monitors. A trial on a PA27USD and a PA32QCV had no freezes. The cause is not proven, so please report any that still happen.
   - After each key of the OSD remote, the monitor must answer a harmless question before the next key is sent.
     A frozen menu is noticed after one key.
   - Every message keeps a minimum gap from the one before it, including across reconnects and between the app and

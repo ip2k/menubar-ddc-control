@@ -489,6 +489,22 @@ struct Rig {
         for _ in 0..<3 { try changed.channel.press(.down) }
     }
 
+    /// Captured from healthy monitors on 2026-12-15, some 120 ms after a menu key. What follows the
+    /// short frame is left over in the monitor's buffer.
+    @Test func aMonitorBusyDrawingItsMenuIsNotAtFault() throws {
+        for busy in [[0x6E, 0x83, 0x04, 0x00, 0x00, 0xB9, 0x00, 0x64, 0x00, 0x50, 0x92],
+                     [0x6E, 0x80, 0xBE, 0x00, 0xE6, 0xD2, 0xD0, 0xA4, 0x0A, 0xF9, 0xAB]] as [[UInt8]] {
+            let rig = Rig()
+            _ = rig.channel.readAll([.brightness, .contrast])
+            rig.monitor.behave { _ in busy }
+            for _ in 0..<5 { #expect(throws: DDCError.busy) { try rig.channel.press(.down) } }
+            #expect(rig.monitor.writes.filter { $0[2] == 0xEB }.count == 1)
+            #expect(rig.channel.restRemaining == nil)
+            rig.monitor.behave(FakeMonitor.healthy)
+            try rig.channel.press(.down)
+        }
+    }
+
     /// The lock file outlives a restart of the Mac, but the clock starts over.
     @Test func aKeyPressedBeforeARestartHoldsNothingUp() throws {
         let rig = Rig()
