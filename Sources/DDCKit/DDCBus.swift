@@ -192,6 +192,13 @@ final class DDCBus: @unchecked Sendable {
     private let clock: BusClock
     private let arbiter: BusArbiter
     private let memory: Memory
+    private let acceptedLock = NSLock()
+    private var accepted = false
+
+    /// Whether this connection has ever taken a message. The M1's HDMI port refuses them all, while
+    /// a frozen monitor still takes them.
+    var hasAccepted: Bool { acceptedLock.withLock { accepted } }
+    private func noteAccepted() { acceptedLock.withLock { accepted = true } }
 
     /// What must outlive one connection to the display.
     final class Memory: @unchecked Sendable {
@@ -314,9 +321,12 @@ final class DDCBus: @unchecked Sendable {
     func sendKey(_ frame: [UInt8]) throws {
         let now = clock.now(), last = memory.lastReply
         if last == 0 || now - min(last, now) > 10_000 * DDCTiming.millisecond { try confirmAnswering() }
-        // Until the display answers, this key counts as not dealt with, and the next one must ask first.
-        memory.lastReply = 0
-        try send(frame, settle: timing.afterOSDKey)
+        do {
+            // Until the display answers, this key counts as not dealt with, and the next one must ask
+            // first. Cleared after sending, because `send` may itself hear a reply before the key goes out.
+            defer { memory.lastReply = 0 }
+            try send(frame, settle: timing.afterOSDKey)
+        }
         try confirmAnswering()
     }
 
@@ -329,6 +339,7 @@ final class DDCBus: @unchecked Sendable {
         do {
             defer { quiet(for: settle) }
             try transport.write(frame)
+            noteAccepted()
             DDCLog.logger.notice("\(self.key, privacy: .private(mask: .hash)) > \(DDCLog.hex(frame), privacy: .public)")
         } catch {
             fail(frame, "\(error)", attempt: 0)
@@ -349,6 +360,7 @@ final class DDCBus: @unchecked Sendable {
             awaitReady()
             do {
                 try transport.write(frame)
+                noteAccepted()
                 quiet(for: timing.beforeReply)
                 awaitReady()
                 let reply = try transport.read(count: replyLength)
@@ -370,6 +382,8 @@ final class DDCBus: @unchecked Sendable {
             }
         }
         let now = clock.now()
+        // An earlier good reply says nothing about the display any more.
+        memory.lastReply = 0
         if answeredNull && !isStuck { lastError = .busy }
         memory.withHealth { if lastError == .busy { $0.recordNull() } else { $0.recordFailure(now: now, isStuck: isStuck) } }
         if case .resting = health {

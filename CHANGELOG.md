@@ -23,12 +23,13 @@ All notable changes to this project are documented here. The format follows
   - Reset, calibration and menu commands are never read, not even by **Read All DDC Values**.
   - After three failed exchanges, or one that shows a frozen monitor, the app leaves the monitor alone for 30 seconds or more and says so.
     It must then answer a read before anything is written to it.
-  - Bulk reads wait while the monitor's menu is in use. Nothing is sent while the displays sleep.
+  - Bulk reads, restores and resets hold off for five seconds after a menu key. Nothing is sent while the displays sleep.
   - Monitors are scanned again only when a display or its connection changed. Previously a change in HDR
     brightness was enough to read everything from every monitor.
   - Opening the menu bar popover reads only the settings it shows. A reconnect no longer reads the capabilities again.
 - `ddc-control set` accepts only advertised codes, and only values the monitor currently allows.
-- Backups and snapshots are saved only if every setting could be read. Reconnecting no longer interrupts a restore.
+- Backups and snapshots are not saved if the monitor stops answering part-way. Settings it gives no value for in its
+  current mode are listed. Reconnecting no longer interrupts a restore.
 - The OSD remote is available once the monitor has answered.
 - Bus traffic is in the system log, so a freeze can be investigated afterwards (see the README).
 

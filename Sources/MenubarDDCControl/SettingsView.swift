@@ -265,7 +265,7 @@ struct SnapshotsPane: View {
                             app.saveSnapshot(named: newName.trimmingCharacters(in: .whitespaces), of: model)
                             newName = ""
                         }
-                        .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty || (model.proArt != nil && !model.canWrite))
+                        .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty || model.link == .probing || (model.proArt != nil && !model.canWrite))
                     }
                 } header: {
                     Text("New snapshot of \(model.name)")

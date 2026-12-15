@@ -57,12 +57,15 @@ final class DisplayModel: Identifiable {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var refreshCoversEverything = false
     @ObservationIgnored private var probeRetries = 0
+    static let probeRetryLimit = 3
+    /// Seconds before each further probe. Tests shorten it.
+    @ObservationIgnored var probeRetryDelay: (Int) -> Double = { 5 * pow(2, Double($0)) }
     @ObservationIgnored private var rereadTask: Task<Void, Never>?
     @ObservationIgnored private var verifyTasks: [VCPCode: Task<Void, Never>] = [:]
 
     var displayID: CGDirectDisplayID { display.id }
 
-    init(display: ExternalDisplay, name: String, software: SoftwareAdjustment, app: AppModel) {
+    init(display: ExternalDisplay, name: String, software: SoftwareAdjustment, app: AppModel?) {
         self.display = display
         id = display.persistentKey
         self.name = name
@@ -109,6 +112,18 @@ final class DisplayModel: Identifiable {
         capabilities?.supports(code) ?? false
     }
 
+    private enum FirstAnswer { case ready(VCPReading?), notYet, silent }
+
+    /// Finds out whether the monitor answers, then reads its settings.
+    ///
+    ///     first answer                     retries left            none left
+    ///     brightness, or "unsupported"     read the settings       read the settings
+    ///     null: there, but not ready       .softwareOnly, retry    read the settings
+    ///     ProArt without capabilities      .softwareOnly, retry    read the settings
+    ///     garbled or refused               .softwareOnly; retry if it answered before
+    ///
+    /// The settings are not read from a monitor that is still waking up: it would leave some of
+    /// them out, and what is read here becomes the state that Restore Previous Values goes back to.
     func probe() async {
         guard let ddc = display.ddc else {
             link = .softwareOnly
@@ -116,28 +131,43 @@ final class DisplayModel: Identifiable {
         }
         link = .probing
         let known = capabilities
-        let (caps, brightness, answers) = await Task.detached { () -> (Capabilities?, VCPReading?, Bool) in
-            let fresh = known == nil ? try? ddc.capabilities() : nil
+        let (caps, answer) = await Task.detached { () -> (Capabilities?, FirstAnswer) in
+            let first: FirstAnswer
             do {
-                return (known ?? fresh, try ddc.readVCP(.brightness), true)
-            } catch DDCError.unsupported, DDCError.busy {
-                return (known ?? fresh, nil, true)
+                first = .ready(try ddc.readVCP(.brightness))
+            } catch DDCError.unsupported {
+                first = .ready(nil)
+            } catch DDCError.busy {
+                return (known, .notYet)
             } catch {
-                return (known ?? fresh, nil, fresh != nil)
+                // Brightness may be the one thing this monitor does not answer properly.
+                guard known == nil, let caps = try? ddc.capabilities() else { return (known, .silent) }
+                return (caps, .ready(nil))
             }
+            return (known ?? (try? ddc.capabilities()), first)
         }.value
         guard display.ddc === ddc else { return }
         capabilities = caps
-        guard answers else {
+        let mayRetry = probeRetries < Self.probeRetryLimit
+        switch answer {
+        case .silent:
+            stopUsingHardware()
+            if ddc.hasAnswered { retryProbe() }
+            return
+        case .notYet where mayRetry, .ready where mayRetry && proArt != nil && caps == nil:
             stopUsingHardware()
             retryProbe()
             return
+        case .ready(let brightness?): readings[.brightness] = brightness
+        case .ready, .notYet: break
         }
-        if let brightness { readings[.brightness] = brightness }
         // Read-only, and before `link` becomes `.hardware`, so nothing can have been written yet.
-        guard await readSettings(settingCodes, from: ddc) else { return }
-        guard !readings.isEmpty else {
+        guard await readSettings(settingCodes, from: ddc), !readings.isEmpty else {
+            guard display.ddc === ddc else { return }
             stopUsingHardware()
+            if message == nil, ddc.restRemaining == nil, ddc.hasAccepted {
+                message = .problem("\(name) answers, but gives no values for its settings. Click Refresh to try again.")
+            }
             retryProbe()
             return
         }
@@ -163,17 +193,19 @@ final class DisplayModel: Identifiable {
     /// The monitor is being rested after invalid replies, or never answered.
     func stopUsingHardware() {
         link = .softwareOnly
-        // A connection that never carried DDC/CI is not a frozen monitor.
-        if let ddc = display.ddc, ddc.restRemaining != nil, ddc.hasAnswered {
+        // A connection that refuses every message, like the M1's HDMI port, is not a frozen monitor,
+        // even when the same monitor answered over another cable.
+        if let ddc = display.ddc, ddc.restRemaining != nil, ddc.hasAnswered, ddc.hasAccepted {
             message = .problem("\(name) stopped giving valid replies, so nothing more is being sent to it. If its menu is frozen, switch the monitor off and on at its power switch, then click Refresh.")
         }
     }
 
-    /// A monitor that answered before may just be slow to wake: ask again a few times, ever less often.
+    /// The monitor may just be slow to wake: ask again a few times, ever less often. Never while it
+    /// is being rested.
     private func retryProbe() {
-        guard let ddc = display.ddc, ddc.hasAnswered, ddc.restRemaining == nil, probeRetries < 3 else { return }
+        guard let ddc = display.ddc, ddc.restRemaining == nil, probeRetries < Self.probeRetryLimit else { return }
+        let delay = probeRetryDelay(probeRetries)
         probeRetries += 1
-        let delay = 5 << (probeRetries - 1)
         Task {
             try? await Task.sleep(for: .seconds(delay))
             if display.ddc === ddc, link == .softwareOnly { await probe() }
@@ -185,6 +217,8 @@ final class DisplayModel: Identifiable {
     func suspend() {
         guard !isBusy else { return }
         display.ddc?.invalidate()
+        rereadTask?.cancel()
+        verifyTasks.values.forEach { $0.cancel() }
         if link == .hardware { link = .probing }
     }
 
@@ -508,15 +542,16 @@ final class DisplayModel: Identifiable {
     func captureProArtSnapshot(named name: String, profile: ProArtProfile) {
         guard canWrite, let ddc = display.ddc else { return }
         runExclusive {
-            let state = await Task.detached { try? ddc.captureState(profile: profile) }.value
-            guard self.display.ddc === ddc, let state, !state.values.isEmpty else {
+            let captured = await Task.detached { try? ddc.captureState(profile: profile) }.value
+            guard self.display.ddc === ddc, let (state, missing) = captured, !state.values.isEmpty else {
                 self.message = .problem("Couldn't read all the monitor settings, so no snapshot was saved.")
                 return
             }
             var snapshot = self.snapshot(named: name)
             snapshot.hardware = state.values
             self.app?.snapshots.append(snapshot)
-            self.message = .info("Saved \(state.values.count) monitor settings.")
+            let omitted = missing.isEmpty ? "" : " Not included, as the monitor gave no value: \(missing.map(profile.name).joined(separator: ", "))."
+            self.message = .info("Saved \(state.values.count) monitor settings.\(omitted)")
         }
     }
 

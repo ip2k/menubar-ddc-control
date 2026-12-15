@@ -228,7 +228,8 @@ struct Rig {
         #expect(result.unanswered == Set(silent.map { VCPCode($0) }))
         #expect(result.values.count == 2)
         #expect(rig.channel.restRemaining == nil)
-        // And they are not asked for again on this connection.
+        // After a second read without a value they are not asked for again on this connection.
+        _ = rig.channel.readAll([.brightness, VCPCode(0x82), VCPCode(0x87)])
         rig.monitor.clear()
         _ = rig.channel.readAll([VCPCode(0x82), VCPCode(0x87)])
         #expect(rig.monitor.log.isEmpty)
@@ -352,7 +353,7 @@ struct Rig {
 
     @Test func ordinaryWritesKeepTheListOfUnansweredCodes() throws {
         let rig = Rig { $0[2] == 0x87 ? FakeMonitor.null($0) : FakeMonitor.healthy($0) }
-        _ = rig.channel.readAll([.brightness, .sharpness])
+        for _ in 0..<2 { _ = rig.channel.readAll([.brightness, .sharpness]) }
         try rig.channel.writeVCP(.brightness, 3, settle: 0.25)
         rig.monitor.clear()
         _ = rig.channel.readAll([.sharpness])
@@ -367,6 +368,65 @@ struct Rig {
         #expect(rig.channel.readAll([.brightness, .sharpness]).values.isEmpty)
         rig.monitor.behave(FakeMonitor.healthy)
         #expect(rig.channel.readAll([.brightness, .sharpness]).values.count == 2)
+    }
+
+    /// A failed read between two keys cancels the earlier confirmation.
+    @Test func noKeyAfterAnyFailedExchange() throws {
+        for answer in [FakeMonitor.garbage, FakeMonitor.null] {
+            let rig = Rig()
+            try rig.channel.press(.open)
+            rig.monitor.behave(answer)
+            _ = try? rig.channel.readVCP(.contrast)
+            rig.monitor.clear()
+            #expect(throws: DDCError.self) { try rig.channel.press(.down) }
+            #expect(!rig.monitor.writes.contains { $0[2] == 0xEB })
+        }
+    }
+
+    /// The reply that ends a trial must not pass for the answer to the key sent after it.
+    @Test func aTrialReplyDoesNotConfirmTheKey() throws {
+        let rig = Rig()
+        _ = try rig.channel.readVCP(.brightness)
+        rig.memory.withHealth { $0 = .trial(strike: 0) }
+        let replies = FakeClock(), start = replies.now()
+        rig.monitor.behave { request in
+            replies.sleep(nanoseconds: 1)
+            return replies.now() - start == 1 ? FakeMonitor.healthy(request) : FakeMonitor.garbage(request)
+        }
+        for _ in 0..<5 { _ = try? rig.channel.press(.down) }
+        #expect(rig.monitor.writes.filter { $0[2] == 0xEB }.count == 1)
+    }
+
+    @Test func aGarbledSettingIsAskedForAgainThenReported() throws {
+        let count = FakeClock(), start = count.now()
+        let once = Rig { request in
+            guard request[2] == 0x12 else { return FakeMonitor.healthy(request) }
+            count.sleep(nanoseconds: 1)
+            return count.now() - start <= 3 ? FakeMonitor.garbage(request) : FakeMonitor.healthy(request)
+        }
+        #expect(try once.channel.captureState().missing.isEmpty)
+        // Three neighbours that always fail would be a frozen monitor; spread out, they are just reported.
+        let always = Rig { [0x0C, 0x14, 0x18].contains($0[2]) ? FakeMonitor.garbage($0) : FakeMonitor.healthy($0) }
+        let captured = try always.channel.captureState()
+        #expect(captured.missing == [VCPCode(0x0C), VCPCode(0x14), VCPCode(0x18)])
+        #expect(!captured.state.values.isEmpty)
+        #expect(always.channel.restRemaining == nil)
+    }
+
+    @Test func onlyNullMessagesEndABulkReadEarly() {
+        let rig = Rig(FakeMonitor.null)
+        let result = rig.channel.readAll((0x10..<0x40).map { VCPCode($0) })
+        #expect(!result.isComplete)
+        #expect(rig.monitor.writes.count == DDCChannel.nullLimit * 3)
+    }
+
+    @Test func restoreWritesNothingItCannotRead() {
+        for answer in [FakeMonitor.garbage, FakeMonitor.null] {
+            let rig = Rig(answer)
+            let report = rig.channel.restore(DisplayState(values: [0x10: 20, 0x16: 151, 0x18: 127, 0x1A: 139]), allowColorDefaults: true)
+            #expect(!report.succeeded && !report.usedColorDefaults)
+            #expect(!rig.monitor.writes.contains { $0[1] == 0x03 })
+        }
     }
 
     @Test func aFailedModeChangeStillSettles() throws {

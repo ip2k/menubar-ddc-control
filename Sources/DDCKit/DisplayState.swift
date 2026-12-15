@@ -42,19 +42,22 @@ public struct RestoreReport: Sendable, Equatable {
 }
 
 extension DDCChannel {
-    /// Reads every restorable setting the monitor answers for. Never writes. Throws rather than
-    /// return part of the settings as if they were all.
-    public func captureState(profile: ProArtProfile? = nil, supported: (VCPCode) -> Bool = { _ in true }) throws -> DisplayState {
+    /// Reads every restorable setting. Never writes. Throws if the read was cut short; `missing`
+    /// lists the settings the monitor gave no value for, which depends on its current mode.
+    public func captureState(profile: ProArtProfile? = nil, supported: (VCPCode) -> Bool = { _ in true }) throws -> (state: DisplayState, missing: [VCPCode]) {
         let reading = readAll((profile?.settings ?? DisplayState.restorableCodes).filter(supported))
         guard reading.isComplete else { throw DDCError.incomplete }
-        return DisplayState(values: Dictionary(uniqueKeysWithValues: reading.values.map { ($0.key.rawValue, $0.value.current) }))
+        let values = reading.values.map { ($0.key.rawValue, $0.value.current) }
+        return (DisplayState(values: Dictionary(uniqueKeysWithValues: values)), reading.unanswered.sorted())
     }
 
     private func current(_ code: VCPCode) -> Int? { try? readVCP(code).current }
 
-    /// Writes `value` unless it is already set, then reads it back.
+    /// Writes `value` unless it is already set, then reads it back. A setting that cannot be read
+    /// is not written.
     private func writeVerified(_ code: VCPCode, _ value: Int, settle: TimeInterval = 0.3) -> Bool {
-        if current(code) == value { return true }
+        guard let now = current(code) else { return false }
+        if now == value { return true }
         guard (try? writeVCP(code, UInt16(clamping: value))) != nil else { return false }
         Thread.sleep(forTimeInterval: settle)
         return current(code) == value
@@ -66,6 +69,7 @@ extension DDCChannel {
     /// through "restore colour defaults" (0x08), which is tried when `allowColorDefaults` is set.
     /// Blocking; call off the main thread.
     public func restore(_ state: DisplayState, allowColorDefaults: Bool, profile: ProArtProfile? = nil) -> RestoreReport {
+        waitForOSD()
         if let profile { return restoreProArt(state, profile: profile) }
         var report = RestoreReport()
 
@@ -82,7 +86,8 @@ extension DDCChannel {
         let gainsMatch = { gains.allSatisfy { self.current($0) == state[$0] } }
         if !gainsMatch() {
             for code in gains { _ = writeVerified(code, state[code]!) }
-            if !gainsMatch(), allowColorDefaults {
+            // Not when the gains are unreadable: that says nothing about whether they are wrong.
+            if !gainsMatch(), allowColorDefaults, gains.allSatisfy({ current($0) != nil }) {
                 _ = try? writeVCP(.restoreColorDefaults, 1)
                 report.usedColorDefaults = true
                 Thread.sleep(forTimeInterval: 2.5)
@@ -111,6 +116,7 @@ extension DDCChannel {
     public func resetToFactoryDefaults(capabilities: Capabilities?) throws {
         let advertises = { (code: VCPCode) in capabilities?.supports(code) ?? true }
         var failure: Error?
+        waitForOSD()
         if advertises(.restoreFactoryDefaults) {
             do { try writeVCP(.restoreFactoryDefaults, 1) } catch { failure = error }
             Thread.sleep(forTimeInterval: 3)

@@ -27,7 +27,8 @@ Session scratch files are lost to temp cleanups; anything worth keeping goes in 
   software gamma.
 - `Sources/MenubarDDCControl`: the SwiftUI app (`MenuBarExtra` + `Settings`), `LSUIElement`.
 - `Sources/ddc-control`: the CLI, also bundled inside the app at `Contents/Resources/ddc-control`.
-- `Tests/DDCKitTests`: Swift Testing; fixtures are bytes captured from the real Edge.
+- `Tests/DDCKitTests`: Swift Testing; fixtures are bytes captured from real monitors. `FakeMonitor` and `Rig`
+  simulate one on a fake clock, and `DisplayModelTests` drives the app's `DisplayModel` with it.
 
 ## Commands
 
@@ -63,6 +64,8 @@ Session scratch files are lost to temp cleanups; anything worth keeping goes in 
 - `DDCBus` is the only code that may touch I2C. Never call the transport elsewhere or add sleeps in callers:
   gaps belong to `DDCTiming`, and the state table for a monitor that stops answering is on `DDCHealth`.
 - Replies are read at offset 0, writes go to subaddress 0x51. ASUS's VCPLibrary does the same.
+- A null message (there, no value), a garbled reply (something is wrong) and a refused transfer (no DDC on this
+  cable) are different events. Keep them apart: most review findings on this code came from mixing them up.
 - Never read command codes (`DDCChannel.notReadable`). Never retry a write.
 - OSD keys are single ticks; the firmware has no hold command (EB 8–11 are InputSelect, QuickFit, Shortcut 1 and 2).
   `OSDKeySequence` repeats them one at a time, and `DDCBus.sendKey` waits for a valid reply after each. Keep that

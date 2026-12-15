@@ -13,6 +13,8 @@ public final class DDCChannel: @unchecked Sendable {
     private var isInvalidated = false
     /// Codes this connection did not answer for while the monitor was otherwise healthy.
     private var unanswered: Set<VCPCode> = []
+    /// How many bulk reads got only null messages for a code.
+    private var nullReads: [VCPCode: Int] = [:]
 
     /// Called on the channel's queue when a queued write fails. Set it before enqueueing writes.
     public var onWriteError: (@Sendable (VCPCode, DDCError) -> Void)?
@@ -41,13 +43,25 @@ public final class DDCChannel: @unchecked Sendable {
     /// Let one attempt through even if the monitor is being rested.
     public func reconnect() {
         bus.reconnect()
-        lock.withLock { unanswered.removeAll() }
+        forgetUnanswered()
     }
+
+    private func forgetUnanswered() {
+        lock.withLock {
+            unanswered.removeAll()
+            nullReads.removeAll()
+        }
+    }
+
+    /// Returns a few seconds after the last key of the monitor's menu.
+    func waitForOSD() { bus.waitForOSD() }
 
     /// Seconds before a monitor that stopped answering is tried again, or nil.
     public var restRemaining: TimeInterval? { bus.restRemaining }
     /// Whether this monitor has given a sound reply since the app started, on any connection.
     public var hasAnswered: Bool { bus.hasAnswered }
+    /// Whether this connection carries DDC/CI messages at all, answered or not.
+    public var hasAccepted: Bool { bus.hasAccepted }
 
     private func onBus<T>(_ body: () throws -> T) throws -> T {
         try bus.exclusively {
@@ -91,7 +105,7 @@ public final class DDCChannel: @unchecked Sendable {
         let gap = max(bus.timing.settle(after: code), UInt64((settle ?? 0) * 1e9))
         try bus.send(DDCProtocol.setVCP(code, value), settle: gap)
         // A new mode can make other settings available.
-        if bus.timing.settle(after: code) > bus.timing.afterWrite { lock.withLock { unanswered.removeAll() } }
+        if bus.timing.settle(after: code) > bus.timing.afterWrite { forgetUnanswered() }
     }
 
     // MARK: Public API
@@ -111,30 +125,57 @@ public final class DDCChannel: @unchecked Sendable {
     }
 
     /// Reads `codes` in order, skipping commands and codes this connection has no answer for.
-    /// Waits while the monitor's own menu is in use. Never writes. Blocking.
+    /// Holds off for a few seconds after a key of the monitor's menu. Never writes. Blocking.
+    ///
+    /// A code whose replies were garbled is asked for once more at the end. A code is only written
+    /// off when the monitor calls it unsupported, or has nothing to say about it in two reads that
+    /// did find other values: a monitor that is waking up answers with null messages at first.
     public func readAll(_ codes: [VCPCode]) -> BulkReading {
         var result = BulkReading()
-        var noValue: Set<VCPCode> = []
-        // A display that is still waking up can answer every code with a null message, so codes are
-        // only written off when another one did have a value.
-        defer { if !result.values.isEmpty { lock.withLock { unanswered.formUnion(noValue) } } }
-        for code in codes where Self.isReadable(code) {
-            if lock.withLock({ unanswered.contains(code) }) {
-                result.unanswered.insert(code)
-                continue
-            }
+        var nulls: [VCPCode] = [], garbled: [VCPCode] = []
+
+        /// False when there is no point in going on.
+        func read(_ code: VCPCode, onGarbled: () -> Void) -> Bool {
             bus.waitForOSD()
             do {
                 result.values[code] = try readVCP(code)
+                result.unanswered.remove(code)
             } catch DDCError.resting, DDCError.replaced {
                 result.isComplete = false
-                return result
+                return false
             } catch {
                 result.unanswered.insert(code)
-                // A garbled reply may be a one-off; these two mean there is no value to be had.
                 switch error as? DDCError {
-                case .unsupported, .busy: noValue.insert(code)
-                default: break
+                case .unsupported: lock.withLock { _ = unanswered.insert(code) }
+                case .busy:
+                    nulls.append(code)
+                    if result.values.isEmpty, nulls.count >= Self.nullLimit {
+                        result.isComplete = false
+                        return false
+                    }
+                default: onGarbled()
+                }
+            }
+            return true
+        }
+
+        for code in codes where Self.isReadable(code) {
+            if lock.withLock({ unanswered.contains(code) }) {
+                result.unanswered.insert(code)
+            } else if !read(code, onGarbled: { garbled.append(code) }) {
+                return result
+            }
+        }
+        // Each second try follows a code that did have a value, so that a few codes which always
+        // fail are not mistaken for a monitor that has stopped answering.
+        if let sound = result.values.keys.min() {
+            for code in garbled {
+                guard (try? readVCP(sound)) != nil, read(code, onGarbled: {}) else { break }
+            }
+            lock.withLock {
+                for code in nulls {
+                    nullReads[code, default: 0] += 1
+                    if nullReads[code]! >= 2 { unanswered.insert(code) }
                 }
             }
         }
@@ -142,6 +183,9 @@ public final class DDCChannel: @unchecked Sendable {
         if restRemaining != nil { result.isComplete = false }
         return result
     }
+
+    /// This many null messages and not one value: the monitor is not ready, so stop asking.
+    static let nullLimit = 6
 
     /// Returns once the display accepted the bytes; `settle` extends the pause before the next message.
     public func writeVCP(_ code: VCPCode, _ value: UInt16, settle: TimeInterval? = nil) throws {
@@ -193,7 +237,8 @@ public final class DDCChannel: @unchecked Sendable {
 
     /// Reads the capabilities string, fragment by fragment.
     public func capabilities() throws -> Capabilities {
-        try queue.sync {
+        bus.waitForOSD()
+        return try queue.sync {
             var bytes: [UInt8] = []
             while true {
                 let offset = bytes.count
