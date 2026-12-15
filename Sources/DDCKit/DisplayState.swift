@@ -58,8 +58,7 @@ extension DDCChannel {
     private func writeVerified(_ code: VCPCode, _ value: Int, settle: TimeInterval = 0.3) -> Bool {
         guard let now = current(code) else { return false }
         if now == value { return true }
-        guard (try? writeVCP(code, UInt16(clamping: value))) != nil else { return false }
-        Thread.sleep(forTimeInterval: settle)
+        guard (try? writeVCP(code, UInt16(clamping: value), settle: settle)) != nil else { return false }
         return current(code) == value
     }
 
@@ -86,11 +85,11 @@ extension DDCChannel {
         let gainsMatch = { gains.allSatisfy { self.current($0) == state[$0] } }
         if !gainsMatch() {
             for code in gains { _ = writeVerified(code, state[code]!) }
-            // Not when the gains are unreadable: that says nothing about whether they are wrong.
-            if !gainsMatch(), allowColorDefaults, gains.allSatisfy({ current($0) != nil }) {
+            // Only for gains seen to be wrong: one that cannot be read may be right.
+            let found = gains.map { current($0) }
+            if allowColorDefaults, !found.contains(nil), zip(gains, found).contains(where: { state[$0] != $1 }) {
                 _ = try? writeVCP(.restoreColorDefaults, 1)
                 report.usedColorDefaults = true
-                Thread.sleep(forTimeInterval: 2.5)
                 if let preset = state[.colorPreset] { _ = writeVerified(.colorPreset, preset, settle: 1.0) }
             }
         }
@@ -118,12 +117,10 @@ extension DDCChannel {
         var failure: Error?
         waitForOSD()
         if advertises(.restoreFactoryDefaults) {
-            do { try writeVCP(.restoreFactoryDefaults, 1) } catch { failure = error }
-            Thread.sleep(forTimeInterval: 3)
+            do { try writeVCP(.restoreFactoryDefaults, 1, settle: 3) } catch { failure = error }
         }
         if advertises(.restoreColorDefaults) {
             do { try writeVCP(.restoreColorDefaults, 1) } catch { failure = failure ?? error }
-            Thread.sleep(forTimeInterval: 2.5)
         }
         if let failure { throw failure }
     }

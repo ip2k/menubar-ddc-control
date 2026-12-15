@@ -13,8 +13,8 @@ public final class DDCChannel: @unchecked Sendable {
     private var isInvalidated = false
     /// Codes this connection did not answer for while the monitor was otherwise healthy.
     private var unanswered: Set<VCPCode> = []
-    /// How many bulk reads got only null messages for a code.
-    private var nullReads: [VCPCode: Int] = [:]
+    /// How many bulk reads in a row found no value for a code.
+    private var failedReads: [VCPCode: Int] = [:]
 
     /// Called on the channel's queue when a queued write fails. Set it before enqueueing writes.
     public var onWriteError: (@Sendable (VCPCode, DDCError) -> Void)?
@@ -40,6 +40,9 @@ public final class DDCChannel: @unchecked Sendable {
         }
     }
 
+    /// Whether `invalidate` was called.
+    public var isClosed: Bool { lock.withLock { isInvalidated } }
+
     /// Let one attempt through even if the monitor is being rested.
     public func reconnect() {
         bus.reconnect()
@@ -49,7 +52,7 @@ public final class DDCChannel: @unchecked Sendable {
     private func forgetUnanswered() {
         lock.withLock {
             unanswered.removeAll()
-            nullReads.removeAll()
+            failedReads.removeAll()
         }
     }
 
@@ -90,18 +93,16 @@ public final class DDCChannel: @unchecked Sendable {
 
     // MARK: On the bus
 
-    private func readOnBus(_ code: VCPCode) throws -> VCPReading {
-        let reply = try bus.request(DDCProtocol.getVCP(code), replyLength: DDCProtocol.vcpReplyLength) {
-            DDCProtocol.parseVCPReply($0, for: code)
-        }
-        switch reply {
+    private func readOnBus(_ code: VCPCode, attempts: Int? = nil) throws -> VCPReading {
+        switch try bus.readVCP(code, attempts: attempts) {
         case .value(let reading): return reading
         case .unsupported: throw DDCError.unsupported(code)
         }
     }
 
     private func writeOnBus(_ code: VCPCode, _ value: UInt16, settle: TimeInterval?) throws {
-        guard Self.isWritable(code, value) else { throw DDCError.refused(code, value) }
+        // Menu keys need the flow control in `press`.
+        guard Self.isWritable(code, value), code.rawValue != 0xEB else { throw DDCError.refused(code, value) }
         let gap = max(bus.timing.settle(after: code), UInt64((settle ?? 0) * 1e9))
         try bus.send(DDCProtocol.setVCP(code, value), settle: gap)
         // A new mode can make other settings available.
@@ -110,9 +111,17 @@ public final class DDCChannel: @unchecked Sendable {
 
     // MARK: Public API
 
-    public func readVCP(_ code: VCPCode) throws -> VCPReading {
+    public func readVCP(_ code: VCPCode) throws -> VCPReading { try readVCP(code, attempts: nil) }
+
+    private func readVCP(_ code: VCPCode, attempts: Int?) throws -> VCPReading {
         guard Self.isReadable(code) else { throw DDCError.notReadable(code) }
-        return try queue.sync { try onBus { try readOnBus(code) } }
+        return try queue.sync { try onBus { try readOnBus(code, attempts: attempts) } }
+    }
+
+    /// Asks the monitor something it is known to answer, or its brightness if nothing is known yet.
+    /// Throws unless the reply is sound.
+    public func confirmAnswering() throws {
+        try queue.sync { try onBus { try bus.confirmAnswering() } }
     }
 
     /// What a read of many settings found.
@@ -127,64 +136,80 @@ public final class DDCChannel: @unchecked Sendable {
     /// Reads `codes` in order, skipping commands and codes this connection has no answer for.
     /// Holds off for a few seconds after a key of the monitor's menu. Never writes. Blocking.
     ///
-    /// A code whose replies were garbled is asked for once more at the end. A code is only written
-    /// off when the monitor calls it unsupported, or has nothing to say about it in two reads that
-    /// did find other values: a monitor that is waking up answers with null messages at first.
+    /// A code without a usable reply says little by itself: the monitor may not have that setting,
+    /// may be waking up, or may be frozen. So the monitor is then asked something it is known to
+    /// answer. If it does, the fault is the code's, which gets a second chance at the end and is
+    /// written off after two reads in a row without a value. If it does not, the read stops.
     public func readAll(_ codes: [VCPCode]) -> BulkReading {
+        enum Outcome { case settled, null, garbled, stopped }
         var result = BulkReading()
-        var nulls: [VCPCode] = [], garbled: [VCPCode] = []
 
-        /// False when there is no point in going on.
-        func read(_ code: VCPCode, onGarbled: () -> Void) -> Bool {
+        func read(_ code: VCPCode, attempts: Int?) -> Outcome {
             bus.waitForOSD()
-            do {
-                result.values[code] = try readVCP(code)
+            switch Result(catching: { try readVCP(code, attempts: attempts) }) {
+            case .success(let reading):
+                result.values[code] = reading
                 result.unanswered.remove(code)
-            } catch DDCError.resting, DDCError.replaced {
-                result.isComplete = false
-                return false
-            } catch {
+                lock.withLock { failedReads[code] = nil }
+                return .settled
+            case .failure(let error):
+                let error = error as? DDCError ?? .noReply
+                if case .resting = error { return .stopped }
+                if error == .replaced { return .stopped }
                 result.unanswered.insert(code)
-                switch error as? DDCError {
-                case .unsupported: lock.withLock { _ = unanswered.insert(code) }
-                case .busy:
-                    nulls.append(code)
-                    if result.values.isEmpty, nulls.count >= Self.nullLimit {
-                        result.isComplete = false
-                        return false
-                    }
-                default: onGarbled()
+                if case .unsupported = error {
+                    lock.withLock { _ = unanswered.insert(code) }
+                    return .settled
                 }
+                return error == .busy ? .null : .garbled
             }
-            return true
         }
+        func incomplete() -> BulkReading {
+            result.isComplete = false
+            return result
+        }
+        func isAnswering() -> Bool { (try? confirmAnswering()) != nil }
 
+        var again: [VCPCode] = [], nulls = 0
         for code in codes where Self.isReadable(code) {
             if lock.withLock({ unanswered.contains(code) }) {
                 result.unanswered.insert(code)
-            } else if !read(code, onGarbled: { garbled.append(code) }) {
-                return result
+                continue
+            }
+            switch read(code, attempts: 1) {
+            case .settled: nulls = 0
+            case .stopped: return incomplete()
+            case .null:
+                again.append(code)
+                nulls += 1
+                if nulls.isMultiple(of: Self.nullLimit), !isAnswering() { return incomplete() }
+            case .garbled:
+                again.append(code)
+                if bus.hasKnownQuestion, !isAnswering() { return incomplete() }
             }
         }
-        // Each second try follows a code that did have a value, so that a few codes which always
-        // fail are not mistaken for a monitor that has stopped answering.
-        if let sound = result.values.keys.min() {
-            for code in garbled {
-                guard (try? readVCP(sound)) != nil, read(code, onGarbled: {}) else { break }
-            }
-            lock.withLock {
-                for code in nulls {
-                    nullReads[code, default: 0] += 1
-                    if nullReads[code]! >= 2 { unanswered.insert(code) }
-                }
+        var missing: [VCPCode] = []
+        for code in again {
+            switch read(code, attempts: nil) {
+            case .settled: continue
+            case .stopped: return incomplete()
+            case .null: missing.append(code)
+            case .garbled:
+                missing.append(code)
+                if bus.hasKnownQuestion, !isAnswering() { return incomplete() }
             }
         }
-        // The last failure may be the one that started a rest.
-        if restRemaining != nil { result.isComplete = false }
+        guard missing.isEmpty || isAnswering() else { return incomplete() }
+        lock.withLock {
+            for code in missing {
+                failedReads[code, default: 0] += 1
+                if failedReads[code]! >= 2 { unanswered.insert(code) }
+            }
+        }
         return result
     }
 
-    /// This many null messages and not one value: the monitor is not ready, so stop asking.
+    /// After this many null messages in a row, check that the monitor is ready to be asked at all.
     static let nullLimit = 6
 
     /// Returns once the display accepted the bytes; `settle` extends the pause before the next message.
@@ -196,6 +221,10 @@ public final class DDCChannel: @unchecked Sendable {
     /// must advertise the code, and the value must be one it accepts now.
     public func writeChecked(_ code: VCPCode, _ value: UInt16, identity: EDIDIdentity, capabilities: Capabilities) throws {
         guard capabilities.supports(code) else { throw DDCError.unsupported(code) }
+        if code.rawValue == 0xEB {
+            guard let command = OSDCommand(rawValue: value) else { throw DDCError.refused(code, value) }
+            return try press(command)
+        }
         // Commands have no current value to check against; `writeVCP` knows their exact values.
         if Self.isReadable(code) {
             let reading = try readVCP(code)

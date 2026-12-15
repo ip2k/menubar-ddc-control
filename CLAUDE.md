@@ -66,6 +66,7 @@ Session scratch files are lost to temp cleanups; anything worth keeping goes in 
 - Replies are read at offset 0, writes go to subaddress 0x51. ASUS's VCPLibrary does the same.
 - A null message (there, no value), a garbled reply (something is wrong) and a refused transfer (no DDC on this
   cable) are different events. Keep them apart: most review findings on this code came from mixing them up.
+  After a bad reply ask something the monitor is known to answer (`confirmAnswering`) before blaming the monitor.
 - Never read command codes (`DDCChannel.notReadable`). Never retry a write.
 - OSD keys are single ticks; the firmware has no hold command (EB 8–11 are InputSelect, QuickFit, Shortcut 1 and 2).
   `OSDKeySequence` repeats them one at a time, and `DDCBus.sendKey` waits for a valid reply after each. Keep that

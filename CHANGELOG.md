@@ -23,6 +23,7 @@ All notable changes to this project are documented here. The format follows
   - Reset, calibration and menu commands are never read, not even by **Read All DDC Values**.
   - After three failed exchanges, or one that shows a frozen monitor, the app leaves the monitor alone for 30 seconds or more and says so.
     It must then answer a read before anything is written to it.
+  - One setting without a usable reply no longer counts against the monitor if it still answers for another.
   - Bulk reads, restores and resets hold off for five seconds after a menu key. Nothing is sent while the displays sleep.
   - Monitors are scanned again only when a display or its connection changed. Previously a change in HDR
     brightness was enough to read everything from every monitor.

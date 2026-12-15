@@ -184,7 +184,7 @@ struct Rig {
         let codes = (0x60...0x90).map { VCPCode(UInt8($0)) }
         let result = rig.channel.readAll(codes.filter { $0.rawValue != 0x60 })
         #expect(result.values.isEmpty)
-        #expect(rig.monitor.writes.count == DDCHealth.failureLimit * 3)
+        #expect(rig.monitor.writes.count == DDCHealth.failureLimit)
         // Nothing gets through meanwhile, on this connection or a new one: not even a write or a key.
         rig.monitor.clear()
         let other = rig.reconnected()
@@ -323,7 +323,8 @@ struct Rig {
 
     @Test func everyBulkReadWaitsForTheMenu() throws {
         for read in [{ _ = try $0.dump(identity: id, capabilities: nil) }, { _ = try $0.captureState() },
-                     { _ = $0.readAll([.brightness]) }] as [(DDCChannel) throws -> Void] {
+                     { _ = $0.readAll([.brightness]) }, { _ = try $0.capabilities() }, { try $0.resetToFactoryDefaults(capabilities: nil) },
+                     { _ = $0.restore(DisplayState(values: [0x10: 1]), allowColorDefaults: false) }] as [(DDCChannel) throws -> Void] {
             let rig = Rig()
             try rig.channel.press(.open)
             let pressed = rig.monitor.log.last!.end
@@ -333,22 +334,41 @@ struct Rig {
         }
     }
 
+    /// The monitor fails for good after a few good replies, in each of the ways seen or imagined.
     @Test func aReadCutShortIsNotABackup() throws {
-        let rig = Rig { $0[1] == 1 && $0[2] >= 0x16 ? FakeMonitor.garbage($0) : FakeMonitor.healthy($0) }
-        #expect(throws: DDCError.incomplete) { try rig.channel.captureState() }
-        let other = Rig { $0[1] == 1 && $0[2] >= 0x16 ? FakeMonitor.garbage($0) : FakeMonitor.healthy($0) }
-        #expect(throws: DDCError.incomplete) { try other.channel.dump(identity: id, capabilities: nil) }
+        for failure in [FakeMonitor.garbage, FakeMonitor.null] {
+            for read in [{ _ = try $0.captureState() }, { _ = try $0.dump(identity: id, capabilities: nil) }] as [(DDCChannel) throws -> Void] {
+                let count = FakeClock(), start = count.now()
+                let rig = Rig { request in
+                    count.sleep(nanoseconds: 1)
+                    return count.now() - start <= 3 ? FakeMonitor.healthy(request) : failure(request)
+                }
+                #expect(throws: DDCError.incomplete) { try read(rig.channel) }
+            }
+        }
         let closed = Rig()
         closed.channel.invalidate()
         #expect(!closed.channel.readAll([.brightness]).isComplete)
     }
 
-    @Test func oneGarbledReplyDoesNotHideASetting() throws {
+    /// Closed between the last code and the second chance for an unanswered one.
+    @Test func aChannelClosedLateIsIncompleteToo() {
         let rig = Rig()
-        rig.monitor.behave(FakeMonitor.garbage)
-        #expect(rig.channel.readAll([.sharpness]).unanswered == [.sharpness])
-        rig.monitor.behave(FakeMonitor.healthy)
-        #expect(rig.channel.readAll([.sharpness]).values[.sharpness] != nil)
+        let channel = rig.channel
+        rig.monitor.behave { request in
+            if request[2] == 0x87 { channel.invalidate(); return FakeMonitor.garbage(request) }
+            return FakeMonitor.healthy(request)
+        }
+        #expect(!channel.readAll([.brightness, .contrast, .sharpness]).isComplete)
+    }
+
+    @Test func oneReadWithoutAValueDoesNotHideASetting() throws {
+        for answer in [FakeMonitor.garbage, FakeMonitor.null] {
+            let rig = Rig { $0[2] == 0x87 ? answer($0) : FakeMonitor.healthy($0) }
+            #expect(rig.channel.readAll([.brightness, .sharpness]).unanswered == [.sharpness])
+            rig.monitor.behave(FakeMonitor.healthy)
+            #expect(rig.channel.readAll([.brightness, .sharpness]).values[.sharpness] != nil)
+        }
     }
 
     @Test func ordinaryWritesKeepTheListOfUnansweredCodes() throws {
@@ -405,19 +425,116 @@ struct Rig {
             return count.now() - start <= 3 ? FakeMonitor.garbage(request) : FakeMonitor.healthy(request)
         }
         #expect(try once.channel.captureState().missing.isEmpty)
-        // Three neighbours that always fail would be a frozen monitor; spread out, they are just reported.
-        let always = Rig { [0x0C, 0x14, 0x18].contains($0[2]) ? FakeMonitor.garbage($0) : FakeMonitor.healthy($0) }
-        let captured = try always.channel.captureState()
-        #expect(captured.missing == [VCPCode(0x0C), VCPCode(0x14), VCPCode(0x18)])
-        #expect(!captured.state.values.isEmpty)
-        #expect(always.channel.restRemaining == nil)
+        // Some always fail, first in the list and next to each other. The monitor is still healthy, read after read.
+        let bad: Set<UInt8> = [0x0B, 0x0C, 0x12, 0x14]
+        let always = Rig { bad.contains($0[2]) ? FakeMonitor.garbage($0) : FakeMonitor.healthy($0) }
+        for round in 0..<6 {
+            let result = always.channel.readAll([0x0B, 0x0C, 0x10, 0x12, 0x14, 0x16].map { VCPCode($0) })
+            #expect(result.isComplete && result.unanswered == Set(bad.map { VCPCode($0) }), "round \(round)")
+            #expect(result.values.count == 2 && always.channel.restRemaining == nil)
+        }
+    }
+
+    /// Only reads without a value in a row write a code off.
+    @Test func twoUnrelatedNullsDoNotHideASetting() {
+        let rig = Rig()
+        for answer in [FakeMonitor.null, FakeMonitor.healthy, FakeMonitor.null, FakeMonitor.healthy] {
+            rig.monitor.behave { $0[2] == 0x12 ? answer($0) : FakeMonitor.healthy($0) }
+            _ = rig.channel.readAll([.brightness, .contrast])
+        }
+        #expect(rig.channel.readAll([.brightness, .contrast]).values.count == 2)
+    }
+
+    /// The app and `ddc-control` have separate memories but share the arbiter.
+    @Test func anotherProcessKnowsAboutKeys() throws {
+        let rig = Rig()
+        let other = DDCChannel(bus: DDCBus(key: "t", transport: rig.monitor, clock: rig.clock, arbiter: rig.arbiter, memory: .init()), label: "cli")
+        let caps = Capabilities(parsing: "(vcp(10 EB))"), edge = EDIDIdentity(vendor: 1, model: 1, serial: 1, name: "Other")
+        try rig.channel.press(.open)
+        let pressed = rig.monitor.log.last!.end
+        rig.monitor.clear()
+        _ = other.readAll([.brightness])
+        #expect(Double(rig.monitor.log[0].start - pressed) / 1e9 > 4)
+
+        _ = try rig.channel.readVCP(.brightness)
+        rig.monitor.behave(FakeMonitor.garbage)
+        #expect(throws: DDCError.self) { try other.writeChecked(VCPCode(0xEB), 3, identity: edge, capabilities: caps) }
+        rig.monitor.clear()
+        #expect(throws: DDCError.self) { try rig.channel.press(.down) }
+        #expect(!rig.monitor.writes.contains { $0[2] == 0xEB })
+        #expect(throws: DDCError.refused(VCPCode(0xEB), 3)) { try Rig().channel.writeVCP(VCPCode(0xEB), 3) }
+    }
+
+    /// A frozen monitor that keeps returning its last good reply is found out by asking something else.
+    @Test func aRepeatedReplyIsNotAnAnswer() throws {
+        let rig = Rig()
+        _ = rig.channel.readAll([.brightness, .contrast])
+        try rig.channel.press(.open)
+        let stale = FakeMonitor.healthy(DDCProtocol.getVCP(rig.monitor.writes.last![2] == 0x10 ? .brightness : .contrast))
+        rig.monitor.behave { _ in stale }
+        rig.monitor.clear()
+        for _ in 0..<5 { _ = try? rig.channel.press(.down) }
+        #expect(rig.monitor.writes.filter { $0[2] == 0xEB }.count == 1)
+    }
+
+    /// Some picture modes may have no brightness; the menu keys must still work then.
+    @Test func keysWorkWhenBrightnessHasNoValue() throws {
+        let rig = Rig { $0[2] == 0x10 ? FakeMonitor.null($0) : FakeMonitor.healthy($0) }
+        _ = rig.channel.readAll([.brightness, .contrast])
+        for _ in 0..<3 { try rig.channel.press(.down) }
+        // Also when it had one until the mode changed.
+        let changed = Rig()
+        _ = changed.channel.readAll([.brightness, .contrast])
+        changed.monitor.behave { $0[2] == 0x10 ? FakeMonitor.null($0) : FakeMonitor.healthy($0) }
+        for _ in 0..<3 { try changed.channel.press(.down) }
+    }
+
+    @Test func anOldReplyDoesNotVouchForTheMonitor() throws {
+        let rig = Rig()
+        try rig.channel.press(.open)
+        rig.clock.advance(seconds: 11)
+        rig.monitor.clear()
+        try rig.channel.press(.down)
+        #expect(rig.monitor.writes.first?[1] == 0x01)
+    }
+
+    @Test func failedWritesCountTowardsARest() {
+        let rig = Rig()
+        rig.monitor.failWrites(.transport(-1))
+        for _ in 0..<3 { _ = try? rig.channel.writeVCP(.brightness, 1) }
+        #expect(rig.channel.restRemaining != nil)
+    }
+
+    @Test func aFactoryResetAlwaysTriesBothCommandsAndReportsFailure() throws {
+        let rig = Rig()
+        try rig.channel.resetToFactoryDefaults(capabilities: nil)
+        let both = [DDCProtocol.setVCP(.restoreFactoryDefaults, 1), DDCProtocol.setVCP(.restoreColorDefaults, 1)]
+        #expect(rig.monitor.writes == both)
+        #expect(rig.monitor.log[1].start - rig.monitor.log[0].end >= 3_000_000_000)
+        let failing = Rig()
+        failing.monitor.failWrites(.transport(-1))
+        #expect(throws: DDCError.transport(-1)) { try failing.channel.resetToFactoryDefaults(capabilities: nil) }
+        #expect(failing.monitor.writes == both)
+    }
+
+    /// The calibrated gains were right; one bad reply must not lead to a colour reset.
+    @Test func oneUnreadableGainDoesNotResetTheColours() {
+        let rig = Rig(), count = FakeClock(), start = count.now()
+        rig.monitor.behave { request in
+            guard request[2] == 0x18 else { return FakeMonitor.healthy(request) }
+            count.sleep(nanoseconds: 1)
+            return count.now() - start <= 6 ? FakeMonitor.garbage(request) : FakeMonitor.healthy(request)
+        }
+        let report = rig.channel.restore(DisplayState(values: [0x16: 50, 0x18: 50, 0x1A: 50]), allowColorDefaults: true)
+        #expect(!report.usedColorDefaults)
+        #expect(!rig.monitor.writes.contains(DDCProtocol.setVCP(.restoreColorDefaults, 1)))
     }
 
     @Test func onlyNullMessagesEndABulkReadEarly() {
         let rig = Rig(FakeMonitor.null)
         let result = rig.channel.readAll((0x10..<0x40).map { VCPCode($0) })
         #expect(!result.isComplete)
-        #expect(rig.monitor.writes.count == DDCChannel.nullLimit * 3)
+        #expect(rig.monitor.writes.count == DDCChannel.nullLimit + 3)
     }
 
     @Test func restoreWritesNothingItCannotRead() {

@@ -204,14 +204,26 @@ final class DDCBus: @unchecked Sendable {
     final class Memory: @unchecked Sendable {
         private let lock = NSLock()
         private var health = DDCHealth.answering(failures: 0)
-        private var osdActiveUntil: UInt64 = 0
+        private var sound: [VCPCode] = []
+        private var lastValue: VCPCode?
         private var repliedAt: UInt64 = 0
         private var answered = false
 
         func withHealth<T>(_ body: (inout DDCHealth) -> T) -> T { lock.withLock { body(&health) } }
-        var osdUntil: UInt64 {
-            get { lock.withLock { osdActiveUntil } }
-            set { lock.withLock { osdActiveUntil = newValue } }
+        /// Codes suited to checking on the display: standard, harmless and common.
+        private static let checkCodes: [VCPCode] = [.brightness, .contrast, .colorPreset, .vcpVersion]
+
+        func noteValue(_ code: VCPCode) {
+            lock.withLock {
+                lastValue = code
+                if Self.checkCodes.contains(code), !sound.contains(code) { sound.append(code) }
+            }
+        }
+        /// Codes this display has given a value for, the one asked last at the end: a frozen display
+        /// may repeat its last good reply, and that only shows when the question changes. For the same
+        /// reason a code is not dropped when its reply is bad.
+        var questions: [VCPCode] {
+            lock.withLock { Self.checkCodes.filter { sound.contains($0) && $0 != lastValue } + (lastValue.map { [$0] } ?? []) }
         }
 
         var lastReply: UInt64 {
@@ -257,7 +269,9 @@ final class DDCBus: @unchecked Sendable {
 
     /// Seconds until the monitor's own menu is assumed closed. Bulk reads wait for it.
     var osdQuietRemaining: TimeInterval? {
-        let until = memory.osdUntil, now = clock.now()
+        arbiter.acquire()
+        let until = arbiter.readyAt(osdKey), now = clock.now()
+        arbiter.release()
         return until > now ? Double(until - now) / 1e9 : nil
     }
 
@@ -266,7 +280,20 @@ final class DDCBus: @unchecked Sendable {
     /// Whether this display has ever given a sound reply. Some connections never carry DDC/CI.
     var hasAnswered: Bool { memory.hasAnswered }
 
-    func noteOSD(activeFor seconds: UInt64) { memory.osdUntil = clock.now() + seconds * 1_000_000_000 }
+    func noteOSD(activeFor seconds: UInt64) {
+        arbiter.acquire()
+        arbiter.setReadyAt(osdKey, clock.now() + seconds * 1_000_000_000)
+        arbiter.release()
+    }
+
+    // Kept beside the ready times, as the app and `ddc-control` must know about each other's keys.
+    private var osdKey: String { "\(key)/osd" }
+    private var pendingKey: String { "\(key)/key" }
+    /// A key was sent, by any process, and the display has not answered anything since.
+    private var isKeyPending: Bool {
+        get { arbiter.readyAt(pendingKey) != 0 }
+        set { if newValue != isKeyPending { arbiter.setReadyAt(pendingKey, newValue ? 1 : 0) } }
+    }
 
     // MARK: Exclusive use
 
@@ -306,11 +333,26 @@ final class DDCBus: @unchecked Sendable {
 
     // MARK: Messages (call inside `exclusively`)
 
-    /// Asks a harmless question and waits for a sound answer, whatever it says.
-    func confirmAnswering() throws {
-        _ = try request(DDCProtocol.getVCP(.brightness), replyLength: DDCProtocol.vcpReplyLength) {
-            DDCProtocol.parseVCPReply($0, for: .brightness)
+    func readVCP(_ code: VCPCode, attempts: Int? = nil) throws -> DDCProtocol.VCPReply {
+        let reply = try request(DDCProtocol.getVCP(code), replyLength: DDCProtocol.vcpReplyLength, attempts: attempts) {
+            DDCProtocol.parseVCPReply($0, for: code)
         }
+        if case .value = reply { memory.noteValue(code) }
+        return reply
+    }
+
+    /// Whether the display has given a value for some code, so that there is a question it can answer.
+    var hasKnownQuestion: Bool { !memory.questions.isEmpty }
+
+    /// Asks something the display is known to answer, and waits for a sound reply, whatever it says.
+    /// This tells a display in trouble from one that merely has no answer for some other code.
+    func confirmAnswering() throws {
+        let known = memory.questions
+        for code in known.isEmpty ? [.brightness] : known.prefix(2) {
+            // Nothing to say about this code may be down to the display's mode: try another.
+            do { _ = try readVCP(code); return } catch DDCError.busy {}
+        }
+        throw DDCError.busy
     }
 
     /// Sends a key and returns once the display has dealt with it.
@@ -320,11 +362,14 @@ final class DDCBus: @unchecked Sendable {
     /// display set the pace, and notices a frozen one after a single key.
     func sendKey(_ frame: [UInt8]) throws {
         let now = clock.now(), last = memory.lastReply
-        if last == 0 || now - min(last, now) > 10_000 * DDCTiming.millisecond { try confirmAnswering() }
+        if isKeyPending || last == 0 || now - min(last, now) > 10_000 * DDCTiming.millisecond { try confirmAnswering() }
         do {
             // Until the display answers, this key counts as not dealt with, and the next one must ask
             // first. Cleared after sending, because `send` may itself hear a reply before the key goes out.
-            defer { memory.lastReply = 0 }
+            defer {
+                memory.lastReply = 0
+                isKeyPending = true
+            }
             try send(frame, settle: timing.afterOSDKey)
         }
         try confirmAnswering()
@@ -350,10 +395,10 @@ final class DDCBus: @unchecked Sendable {
     }
 
     /// Sends a request and reads its reply. Only these are retried, because asking twice is harmless.
-    func request<T>(_ frame: [UInt8], replyLength: Int, parse: ([UInt8]) -> T?) throws -> T {
+    func request<T>(_ frame: [UInt8], replyLength: Int, attempts limit: Int? = nil, parse: ([UInt8]) -> T?) throws -> T {
         guard DDCProtocol.isValidRequest(frame) else { throw DDCError.malformedRequest }
         // One attempt is enough to learn whether a monitor that had stopped answering is back.
-        let attempts: Int = if case .trial = health { 1 } else { max(timing.attempts, 1) }
+        let attempts: Int = if case .trial = health { 1 } else { max(limit ?? timing.attempts, 1) }
         var lastError = DDCError.noReply
         var answeredNull = false, isStuck = false
         for attempt in 0..<attempts {
@@ -369,6 +414,7 @@ final class DDCBus: @unchecked Sendable {
                     DDCLog.logger.notice("\(self.key, privacy: .private(mask: .hash)) > \(DDCLog.hex(frame), privacy: .public) < \(DDCLog.hex(reply), privacy: .public)")
                     memory.withHealth { $0.recordReply() }
                     memory.lastReply = clock.now()
+                    isKeyPending = false
                     return parsed
                 }
                 if DDCProtocol.isNullMessage(reply) { answeredNull = true }
