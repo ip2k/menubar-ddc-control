@@ -222,9 +222,11 @@ struct Rig {
 
     /// The PA32QCV leaves 0x82, 0x87 and 0x8A unanswered, next to each other.
     @Test func nullMessagesAreNotFailures() {
-        let rig = Rig(FakeMonitor.null)
-        let result = rig.channel.readAll([VCPCode(0x82), VCPCode(0x87), VCPCode(0x8A), VCPCode(0x90)])
-        #expect(result.unanswered.count == 4)
+        let silent: Set<UInt8> = [0x82, 0x87, 0x8A]
+        let rig = Rig { silent.contains($0[2]) ? FakeMonitor.null($0) : FakeMonitor.healthy($0) }
+        let result = rig.channel.readAll([.brightness, VCPCode(0x82), VCPCode(0x87), VCPCode(0x8A), VCPCode(0x90)])
+        #expect(result.unanswered == Set(silent.map { VCPCode($0) }))
+        #expect(result.values.count == 2)
         #expect(rig.channel.restRemaining == nil)
         // And they are not asked for again on this connection.
         rig.monitor.clear()
