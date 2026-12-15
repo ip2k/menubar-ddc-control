@@ -204,8 +204,13 @@ final class DDCBus: @unchecked Sendable {
     final class Memory: @unchecked Sendable {
         private let lock = NSLock()
         private var health = DDCHealth.answering(failures: 0)
-        private var sound: [VCPCode] = []
-        private var lastValue: VCPCode?
+        private var withValue: [VCPCode] = []
+        private var lastSound: VCPCode?
+        /// Codes whose latest reply was bad. They are asked last, but stay in use: if they were
+        /// dropped, only the question a frozen display can fake might be left.
+        private var doubtful: Set<VCPCode> = []
+
+        func noteBad(_ code: VCPCode) { lock.withLock { _ = doubtful.insert(code) } }
         private var repliedAt: UInt64 = 0
         private var answered = false
 
@@ -213,17 +218,27 @@ final class DDCBus: @unchecked Sendable {
         /// Codes suited to checking on the display: standard, harmless and common.
         private static let checkCodes: [VCPCode] = [.brightness, .contrast, .colorPreset, .vcpVersion]
 
-        func noteValue(_ code: VCPCode) {
+        func noteSound(_ code: VCPCode, hasValue: Bool) {
             lock.withLock {
-                lastValue = code
-                if Self.checkCodes.contains(code), !sound.contains(code) { sound.append(code) }
+                lastSound = code
+                doubtful.remove(code)
+                guard hasValue else { return }
+                withValue.removeAll { $0 == code }
+                withValue.append(code)
+                // The check codes, and the latest few others for displays that lack those.
+                let others = withValue.filter { !Self.checkCodes.contains($0) }
+                if others.count > 2 { withValue.removeAll { $0 == others[0] } }
             }
         }
-        /// Codes this display has given a value for, the one asked last at the end: a frozen display
-        /// may repeat its last good reply, and that only shows when the question changes. For the same
-        /// reason a code is not dropped when its reply is bad.
-        var questions: [VCPCode] {
-            lock.withLock { Self.checkCodes.filter { sound.contains($0) && $0 != lastValue } + (lastValue.map { [$0] } ?? []) }
+        /// Codes this display has given a value for, check codes first. The one it replied to last comes
+        /// at the end: a frozen display may repeat its last good reply, and that only shows when the
+        /// question changes.
+        var questions: (others: [VCPCode], last: VCPCode?) {
+            lock.withLock {
+                let known = Self.checkCodes.filter(withValue.contains) + withValue.filter { !Self.checkCodes.contains($0) }
+                let others = known.filter { $0 != lastSound }
+                return (others.filter { !doubtful.contains($0) } + others.filter(doubtful.contains), known.first { $0 == lastSound })
+            }
         }
 
         var lastReply: UInt64 {
@@ -272,7 +287,9 @@ final class DDCBus: @unchecked Sendable {
         arbiter.acquire()
         let until = arbiter.readyAt(osdKey), now = clock.now()
         arbiter.release()
-        return until > now ? Double(until - now) / 1e9 : nil
+        // As in `remainingWait`: a time far ahead was written before a restart.
+        guard until > now, until - now <= 10_000 * DDCTiming.millisecond else { return nil }
+        return Double(until - now) / 1e9
     }
 
     func waitForOSD() { while let wait = osdQuietRemaining { clock.sleep(nanoseconds: UInt64(wait * 1e9) + 1) } }
@@ -334,25 +351,45 @@ final class DDCBus: @unchecked Sendable {
     // MARK: Messages (call inside `exclusively`)
 
     func readVCP(_ code: VCPCode, attempts: Int? = nil) throws -> DDCProtocol.VCPReply {
-        let reply = try request(DDCProtocol.getVCP(code), replyLength: DDCProtocol.vcpReplyLength, attempts: attempts) {
-            DDCProtocol.parseVCPReply($0, for: code)
+        let reply: DDCProtocol.VCPReply
+        do {
+            reply = try request(DDCProtocol.getVCP(code), replyLength: DDCProtocol.vcpReplyLength, attempts: attempts) {
+                DDCProtocol.parseVCPReply($0, for: code)
+            }
+        } catch {
+            memory.noteBad(code)
+            throw error
         }
-        if case .value = reply { memory.noteValue(code) }
+        if case .value = reply { memory.noteSound(code, hasValue: true) } else { memory.noteSound(code, hasValue: false) }
         return reply
     }
 
     /// Whether the display has given a value for some code, so that there is a question it can answer.
-    var hasKnownQuestion: Bool { !memory.questions.isEmpty }
+    var hasKnownQuestion: Bool {
+        let known = memory.questions
+        return !known.others.isEmpty || known.last != nil
+    }
 
     /// Asks something the display is known to answer, and waits for a sound reply, whatever it says.
     /// This tells a display in trouble from one that merely has no answer for some other code.
+    ///
+    /// A bad reply to one question may be down to that code and the display's mode, so the others are
+    /// tried, until the display is rested. After a garbled reply the code it replied to last does not
+    /// count, as that could be an old reply.
     func confirmAnswering() throws {
         let known = memory.questions
-        for code in known.isEmpty ? [.brightness] : known.prefix(2) {
-            // Nothing to say about this code may be down to the display's mode: try another.
-            do { _ = try readVCP(code); return } catch DDCError.busy {}
+        var failure: DDCError?
+        for code in hasKnownQuestion ? known.others : [.brightness] {
+            do { _ = try readVCP(code); return } catch let error as DDCError {
+                if failure == nil || error != .busy { failure = error }
+                if case .resting = health { throw error }
+            }
         }
-        throw DDCError.busy
+        if let last = known.last, failure == nil || failure == .busy {
+            _ = try readVCP(last)
+            return
+        }
+        throw failure ?? .busy
     }
 
     /// Sends a key and returns once the display has dealt with it.

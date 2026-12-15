@@ -28,6 +28,7 @@ All notable changes to this project are documented here. The format follows
   - Monitors are scanned again only when a display or its connection changed. Previously a change in HDR
     brightness was enough to read everything from every monitor.
   - Opening the menu bar popover reads only the settings it shows. A reconnect no longer reads the capabilities again.
+  - While a slider is dragged, the monitor must answer after every five changes.
 - `ddc-control set` accepts only advertised codes, and only values the monitor currently allows.
 - Backups and snapshots are not saved if the monitor stops answering part-way. Settings it gives no value for in its
   current mode are listed. Reconnecting no longer interrupts a restore.

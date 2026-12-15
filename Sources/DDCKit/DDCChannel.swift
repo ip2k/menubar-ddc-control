@@ -10,6 +10,9 @@ public final class DDCChannel: @unchecked Sendable {
     private let lock = NSLock()
     private var pendingWrites: [VCPCode: UInt16] = [:]
     private var flushScheduled = false
+    /// Queued writes sent since the monitor last answered. Only used on `queue`.
+    private var unconfirmedWrites = 0
+    static let unconfirmedWriteLimit = 5
     private var isInvalidated = false
     /// Codes this connection did not answer for while the monitor was otherwise healthy.
     private var unanswered: Set<VCPCode> = []
@@ -185,7 +188,8 @@ public final class DDCChannel: @unchecked Sendable {
                 if nulls.isMultiple(of: Self.nullLimit), !isAnswering() { return incomplete() }
             case .garbled:
                 again.append(code)
-                if bus.hasKnownQuestion, !isAnswering() { return incomplete() }
+                let known = bus.hasKnownQuestion
+                if !isAnswering(), known { return incomplete() }
             }
         }
         var missing: [VCPCode] = []
@@ -196,7 +200,8 @@ public final class DDCChannel: @unchecked Sendable {
             case .null: missing.append(code)
             case .garbled:
                 missing.append(code)
-                if bus.hasKnownQuestion, !isAnswering() { return incomplete() }
+                let known = bus.hasKnownQuestion
+                if !isAnswering(), known { return incomplete() }
             }
         }
         guard missing.isEmpty || isAnswering() else { return incomplete() }
@@ -300,6 +305,12 @@ public final class DDCChannel: @unchecked Sendable {
         queue.async { [self] in
             while let (code, value) = nextPendingWrite() {
                 do {
+                    // A write has no reply, so a drag could go on for long at a monitor that has frozen.
+                    if unconfirmedWrites >= Self.unconfirmedWriteLimit {
+                        try onBus { try bus.confirmAnswering() }
+                        unconfirmedWrites = 0
+                    }
+                    unconfirmedWrites += 1
                     try onBus { try writeOnBus(code, value, settle: 0.15) }
                 } catch DDCError.replaced {
                 } catch let error as DDCError {

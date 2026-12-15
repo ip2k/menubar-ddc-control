@@ -220,4 +220,22 @@ import Testing
         // The refresh that normally follows was skipped.
         #expect(rig.monitor.writes.filter { $0 == DDCProtocol.getVCP(.brightness) }.count == 1)
     }
+
+    /// The new preset brings its own brightness, which is not the monitor ignoring the slider.
+    @Test func aPresetChangeDoesNotDisableTheSliderUsedJustBefore() async {
+        let rig = Rig()
+        rig.monitor.behave { request in
+            if request[1] == 0xF3 {
+                let caps = Array("(vcp(10 12 14(05 06)))".utf8), offset = Int(request[2]) << 8 | Int(request[3])
+                return FakeMonitor.reply([0xE3, request[2], request[3]] + caps.dropFirst(offset).prefix(32))
+            }
+            return FakeMonitor.healthy(request)
+        }
+        let model = model(rig)
+        await model.probe()
+        model.set(.brightness, 60)
+        model.set(.colorPreset, 6)
+        try? await Task.sleep(for: .milliseconds(1800))
+        #expect(!model.ignoredCodes.contains(.brightness))
+    }
 }

@@ -197,11 +197,12 @@ final class DisplayModel: Identifiable {
         }
     }
 
-    /// The monitor may just be slow to wake: ask again a few times, ever less often. Never while it
-    /// is being rested.
+    /// The monitor may just be slow to wake, or starting after it was switched off and on: ask again
+    /// a few times, ever less often. One that is being rested is left alone until the rest is over,
+    /// and then gets a single question.
     private func retryProbe() {
-        guard let ddc = display.ddc, ddc.restRemaining == nil, probeRetries < Self.probeRetryLimit else { return }
-        let delay = probeRetryDelay(probeRetries)
+        guard let ddc = display.ddc, probeRetries < Self.probeRetryLimit else { return }
+        let delay = max(probeRetryDelay(probeRetries), ddc.restRemaining.map { $0 + 1 } ?? 0)
         probeRetries += 1
         Task {
             try? await Task.sleep(for: .seconds(delay))
@@ -357,7 +358,10 @@ final class DisplayModel: Identifiable {
         editedAt[code] = .now
         message = nil
         ddc.enqueueWrite(code, UInt16(clamped))
-        if code == .colorPreset || code == proArt?.preset { scheduleReread() }
+        if code == .colorPreset || code == proArt?.preset {
+            cancelVerification()
+            scheduleReread()
+        }
         scheduleVerify(code, clamped)
     }
 
@@ -389,6 +393,11 @@ final class DisplayModel: Identifiable {
 
     /// Reads a control back once the writes stop. A monitor that acknowledges a write but keeps
     /// its old value (the Edge's RGB gains) gets that control disabled rather than a slider that lies.
+    private func cancelVerification() {
+        verifyTasks.values.forEach { $0.cancel() }
+        verifyTasks.removeAll()
+    }
+
     private func scheduleVerify(_ code: VCPCode, _ written: Int) {
         guard let ddc = display.ddc else { return }
         verifyTasks[code]?.cancel()
@@ -538,6 +547,7 @@ final class DisplayModel: Identifiable {
     private func runExclusive(_ body: @escaping @MainActor () async -> Void) {
         guard !isBusy, let ddc = display.ddc else { return }
         isBusy = true
+        cancelVerification()
         Task {
             await Task.detached { ddc.drain() }.value
             await body()

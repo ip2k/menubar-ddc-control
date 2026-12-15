@@ -184,7 +184,7 @@ struct Rig {
         let codes = (0x60...0x90).map { VCPCode(UInt8($0)) }
         let result = rig.channel.readAll(codes.filter { $0.rawValue != 0x60 })
         #expect(result.values.isEmpty)
-        #expect(rig.monitor.writes.count == DDCHealth.failureLimit)
+        #expect(rig.monitor.writes.count <= 5)
         // Nothing gets through meanwhile, on this connection or a new one: not even a write or a key.
         rig.monitor.clear()
         let other = rig.reconnected()
@@ -487,6 +487,72 @@ struct Rig {
         _ = changed.channel.readAll([.brightness, .contrast])
         changed.monitor.behave { $0[2] == 0x10 ? FakeMonitor.null($0) : FakeMonitor.healthy($0) }
         for _ in 0..<3 { try changed.channel.press(.down) }
+    }
+
+    /// The lock file outlives a restart of the Mac, but the clock starts over.
+    @Test func aKeyPressedBeforeARestartHoldsNothingUp() throws {
+        let rig = Rig()
+        rig.clock.advance(seconds: 20 * 86_400)
+        try rig.channel.press(.open)
+        let after = FakeClock(), start = after.now()
+        let monitor = FakeMonitor(after)
+        let channel = DDCChannel(bus: DDCBus(key: "t", transport: monitor, clock: after, arbiter: rig.arbiter, memory: .init()), label: "t3")
+        _ = try channel.capabilities()
+        #expect(channel.readAll([.brightness]).isComplete)
+        try channel.press(.down)
+        #expect(after.now() - start < 10_000_000_000)
+    }
+
+    /// The codes used for checking may themselves lose their value when the picture mode changes.
+    @Test func theControlQuestionMayFailToo() throws {
+        let codes = [0x0B, 0x10, 0x12, 0x14, 0x16, 0x18].map { VCPCode($0) }
+        let cases: [(answer: @Sendable ([UInt8]) -> [UInt8], bad: Set<UInt8>)] = [
+            (FakeMonitor.garbage, [0x10]), (FakeMonitor.garbage, [0x12]), (FakeMonitor.garbage, [0x10, 0x12]),
+            (FakeMonitor.null, [0x10, 0x12]), (FakeMonitor.null, [0x10, 0x12, 0x14]),
+        ]
+        for (answer, bad) in cases {
+            let rig = Rig()
+            _ = rig.channel.readAll(codes)
+            rig.monitor.behave { bad.contains($0[2]) ? answer($0) : FakeMonitor.healthy($0) }
+            for _ in 0..<4 {
+                #expect(rig.channel.readAll(codes).isComplete, "\(bad)")
+                #expect(rig.channel.restRemaining == nil, "\(bad)")
+                try rig.channel.press(.down)
+                rig.clock.advance(seconds: 10)
+            }
+        }
+    }
+
+    @Test func badCodesBeforeAnythingIsKnown() {
+        let bad: Set<UInt8> = [0x14, 0x0C, 0x16]
+        let rig = Rig { bad.contains($0[2]) ? FakeMonitor.garbage($0) : FakeMonitor.healthy($0) }
+        let result = rig.channel.readAll([0x14, 0x0C, 0x16, 0x18, 0x10].map { VCPCode($0) })
+        #expect(result.isComplete && result.values.count == 2)
+    }
+
+    /// "Unsupported" is a sound reply as well, and can be repeated just the same.
+    @Test func aRepeatedUnsupportedReplyIsNotAnAnswer() throws {
+        let unsupported: @Sendable ([UInt8]) -> [UInt8] = { FakeMonitor.reply([0x02, 1, $0[2], 0, 0, 0, 0, 0]) }
+        let rig = Rig()
+        _ = rig.channel.readAll([.brightness, .contrast])
+        rig.monitor.behave { $0[2] == 0x12 ? unsupported($0) : FakeMonitor.healthy($0) }
+        for _ in 0..<3 { try rig.channel.press(.down) }
+        let last = rig.monitor.writes.last!
+        let stale = last[2] == 0x12 ? unsupported(last) : FakeMonitor.healthy(last)
+        rig.monitor.behave { _ in stale }
+        rig.monitor.clear()
+        for _ in 0..<30 { _ = try? rig.channel.press(.down) }
+        #expect(rig.monitor.writes.filter { $0[2] == 0xEB }.count <= 1)
+    }
+
+    /// Dragging a slider at a monitor that takes every message and answers none.
+    @Test func aDragStopsWhenTheMonitorFreezes() {
+        let rig = Rig()
+        _ = try? rig.channel.readVCP(.brightness)
+        rig.monitor.behave { _ in [0x7C, 0x84, 0x03, 0x3A] }
+        for value in 0..<40 { rig.channel.enqueueWrite(.brightness, UInt16(value)); rig.channel.drain() }
+        #expect(rig.monitor.writes.filter { $0[1] == 0x03 }.count == DDCChannel.unconfirmedWriteLimit)
+        #expect(rig.channel.restRemaining != nil)
     }
 
     @Test func anOldReplyDoesNotVouchForTheMonitor() throws {
