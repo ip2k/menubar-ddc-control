@@ -23,6 +23,20 @@ enum IOAV {
 
     static var isAvailable: Bool { create != nil && copyEDID != nil && readI2C != nil && writeI2C != nil }
 
+    /// Registry IDs of the AV services. A reconnected display gets a new one.
+    static func serviceIDs() -> Set<UInt64> {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var found: Set<UInt64> = []
+        while case let entry = IOIteratorNext(iterator), entry != 0 {
+            defer { IOObjectRelease(entry) }
+            var id: UInt64 = 0
+            if IORegistryEntryGetRegistryEntryID(entry, &id) == KERN_SUCCESS { found.insert(id) }
+        }
+        return found
+    }
+
     /// Every external display's AV service that can report an EDID. Services without one
     /// are stale proxies left behind by unplugged displays and would fail every transfer.
     static func externalServices() -> [(service: CFTypeRef, edid: Data)] {

@@ -91,7 +91,8 @@ final class ProArtRemote {
                 do { try channel.press(command); return nil } catch { return error }
             }.value
             let isCurrent = app?.selected === model && model.display.ddc === channel
-            if isCurrent { feedback = failure.map { "Not sent: \($0)." } ?? "\(command.title) requested." }
+            if isCurrent, channel.restRemaining != nil { model.stopUsingHardware() }
+            if isCurrent { feedback = failure.map { "\(command.title) was not confirmed: \($0)." } ?? "\(command.title): the monitor answered." }
             finish(nil, sent: failure == nil && isCurrent)
         }
     }

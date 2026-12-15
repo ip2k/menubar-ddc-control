@@ -65,7 +65,9 @@ Session scratch files are lost to temp cleanups; anything worth keeping goes in 
 - Replies are read at offset 0, writes go to subaddress 0x51. ASUS's VCPLibrary does the same.
 - Never read command codes (`DDCChannel.notReadable`). Never retry a write.
 - OSD keys are single ticks; the firmware has no hold command (EB 8–11 are InputSelect, QuickFit, Shortcut 1 and 2).
-  `OSDKeySequence` repeats them one at a time.
+  `OSDKeySequence` repeats them one at a time, and `DDCBus.sendKey` waits for a valid reply after each. Keep that
+  flow control: keys alone, sent blind at least 50 ms apart, preceded the first two PA27USD freezes.
+- `didChangeScreenParametersNotification` also fires for HDR headroom changes; compare `DisplayDirectory.connections()`.
 - The cause of the freezes is **not proven**. After one, save
   `log show --last 1h --info --predicate 'subsystem == "com.ip2k.DDCKit"'` before anything else.
 

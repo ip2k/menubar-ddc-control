@@ -102,6 +102,18 @@ Static analysis with REA and Hopper found that the MCM103 Windows package config
 
 The owner reported that the PA32QCV and PA27USD menus sometimes freeze, with visual glitches, until the monitor is power-cycled. No freeze was reproduced and no monitor was probed during this work. The findings come from the source, the DDC/CI 1.1 text, other implementations and static analysis of ASUS DisplayWidget Center 1.5.3.
 
+The first two freezes (PA27USD, 2026-12-11, about 19:20 UTC) came before this app had ProArt code. A standalone remote was in use that sent OSD keys at least 50 ms apart, with no bulk reads, and read replies at offset 0. So none of the 0.4.1 faults below is necessary for a freeze, and blind key presses are the leading suspect. The owner also thought a calibration might have been running.
+
+Replies read while that monitor was frozen:
+
+```
+7C 82 01 3A B5 FF 9D 37 B3 63 23
+7C 84 03 3A B5 FF 9D 37 B3 63 23
+7C 82 01 6E A3 4E F9 AB 2F 9A 2D
+```
+
+`82 01` and `84 03` are the headers of our own Get and Set requests; a reply starts `6E 88 02`. IOKit reported success each time. The likely reading is that the I2C hardware still took messages into a buffer that the firmware had stopped processing. It is an inference: no bus capture was made.
+
 What release 0.4.1 did:
 
 - It sent the next request directly after a good reply. DDC/CI asks for 50 ms, and lets a display use one buffer for requests and replies.

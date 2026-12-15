@@ -152,7 +152,7 @@ final class DisplayModel: Identifiable {
     }
 
     /// The monitor is being rested after invalid replies, or never answered.
-    private func stopUsingHardware() {
+    func stopUsingHardware() {
         link = .softwareOnly
         if display.ddc?.restRemaining != nil {
             message = .problem("\(name) stopped giving valid replies, so nothing more is being sent to it. If its menu is frozen, switch the monitor off and on at its power switch, then click Refresh.")

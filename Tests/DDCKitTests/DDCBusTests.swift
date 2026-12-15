@@ -215,7 +215,8 @@ struct Rig {
         rig.channel.reconnect()
         rig.monitor.clear()
         try rig.channel.press(.open)
-        #expect(rig.monitor.writes == [DDCProtocol.getVCP(.brightness), DDCProtocol.setVCP(VCPCode(0xEB), 1)])
+        let ask = DDCProtocol.getVCP(.brightness)
+        #expect(rig.monitor.writes == [ask, DDCProtocol.setVCP(VCPCode(0xEB), 1), ask])
         #expect(rig.channel.restRemaining == nil)
     }
 
@@ -229,6 +230,42 @@ struct Rig {
         rig.monitor.clear()
         _ = await rig.channel.readAll([VCPCode(0x82), VCPCode(0x87)])
         #expect(rig.monitor.log.isEmpty)
+    }
+
+    /// Bytes read from the owner's PA27USD while its menu was frozen on 2026-12-11.
+    @Test func aFrozenMenuGetsNoSecondKey() throws {
+        let frozen: [[UInt8]] = [
+            [0x7C, 0x82, 0x01, 0x3A, 0xB5, 0xFF, 0x9D, 0x37, 0xB3, 0x63, 0x23],
+            [0x7C, 0x84, 0x03, 0x3A, 0xB5, 0xFF, 0x9D, 0x37, 0xB3, 0x63, 0x23],
+            [0x7C, 0x82, 0x01, 0x6E, 0xA3, 0x4E, 0xF9, 0xAB, 0x2F, 0x9A, 0x2D],
+        ]
+        for bytes in frozen {
+            #expect(DDCProtocol.echoesRequest(bytes))
+            let rig = Rig()
+            _ = try rig.channel.readVCP(.brightness)
+            rig.monitor.behave { _ in bytes }
+            #expect(throws: DDCError.noReply) { try rig.channel.press(.down) }
+            #expect(rig.channel.restRemaining != nil)
+            #expect(throws: DDCError.self) { try rig.channel.press(.down) }
+            #expect(rig.monitor.writes.filter { $0[2] == 0xEB }.count == 1)
+        }
+        #expect(!DDCProtocol.echoesRequest(FakeMonitor.healthy(DDCProtocol.getVCP(.brightness))))
+    }
+
+    /// Drawing the menu can delay the answer; the next key waits for it.
+    @Test func aBusyMenuSlowsTheKeysDown() throws {
+        let rig = Rig()
+        _ = try rig.channel.readVCP(.brightness)
+        let calls = FakeClock()
+        let start = calls.now()
+        rig.monitor.behave { request in
+            calls.sleep(nanoseconds: 1)
+            return calls.now() - start == 1 ? FakeMonitor.null(request) : FakeMonitor.healthy(request)
+        }
+        rig.monitor.clear()
+        try rig.channel.press(.up)
+        #expect(rig.monitor.writes.map { $0[2] } == [0xEB, 0x10, 0x10])
+        #expect(rig.channel.restRemaining == nil)
     }
 
     @Test func restTableCoversEveryEvent() {
@@ -413,7 +450,10 @@ struct Rig {
     @Test func heldKeysKeepTheBusGap() throws {
         let rig = Rig()
         for _ in 0..<50 { try rig.channel.press(.up) }
-        #expect(rig.smallestGap >= 60)
+        #expect(rig.smallestGap >= 50)
+        // Never two keys without an answer in between.
+        let keys = rig.monitor.writes.indices.filter { rig.monitor.writes[$0][2] == 0xEB }
+        #expect(keys.count == 50 && zip(keys, keys.dropFirst()).allSatisfy { $1 - $0 == 2 })
         #expect(rig.channel.osdQuietRemaining! > 14)
     }
 }

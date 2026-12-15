@@ -116,7 +116,7 @@ struct DDCTiming: Sendable {
     /// After a reply has been read. Displays may use one buffer for requests and replies.
     var afterReply = 60 * millisecond
     var afterWrite = 100 * millisecond
-    /// Sets the speed of a held arrow. ASUS's software repeats the same command with 50 ms between.
+    /// After a key, before asking whether the display has dealt with it.
     var afterOSDKey = 60 * millisecond
     /// After the first, second… failed attempt.
     var afterFailure = [200 * millisecond, 400 * millisecond, 800 * millisecond]
@@ -137,6 +137,7 @@ struct DDCTiming: Sendable {
 ///
 ///     state \ event   good reply   failed exchange           rest over   user reconnects
 ///     answering(n)    answering(0) n+1; resting at the limit  —           answering(0)
+///                                  or at once if it only echoes requests
 ///     resting         —            —  (nothing is sent)       trial       trial
 ///     trial           answering(0) resting, twice as long     —           trial
 enum DDCHealth: Equatable, Sendable {
@@ -157,9 +158,9 @@ enum DDCHealth: Equatable, Sendable {
 
     mutating func recordReply() { self = .answering(failures: 0) }
 
-    mutating func recordFailure(now: UInt64) {
+    mutating func recordFailure(now: UInt64, isStuck: Bool = false) {
         switch self {
-        case .answering(let failures) where failures + 1 < Self.failureLimit: self = .answering(failures: failures + 1)
+        case .answering(let failures) where failures + 1 < Self.failureLimit && !isStuck: self = .answering(failures: failures + 1)
         case .answering: self = .resting(until: now + Self.firstRest, strike: 1)
         case .trial(let strike):
             let rest = min(Self.firstRest << UInt64(min(strike, 8)), Self.longestRest)
@@ -192,11 +193,17 @@ final class DDCBus: @unchecked Sendable {
         private let lock = NSLock()
         private var health = DDCHealth.answering(failures: 0)
         private var osdActiveUntil: UInt64 = 0
+        private var repliedAt: UInt64 = 0
 
         func withHealth<T>(_ body: (inout DDCHealth) -> T) -> T { lock.withLock { body(&health) } }
         var osdUntil: UInt64 {
             get { lock.withLock { osdActiveUntil } }
             set { lock.withLock { osdActiveUntil = newValue } }
+        }
+
+        var lastReply: UInt64 {
+            get { lock.withLock { repliedAt } }
+            set { lock.withLock { repliedAt = newValue } }
         }
 
         private static let registryLock = NSLock()
@@ -279,15 +286,30 @@ final class DDCBus: @unchecked Sendable {
 
     // MARK: Messages (call inside `exclusively`)
 
+    /// Asks a harmless question and waits for a sound answer, whatever it says.
+    func confirmAnswering() throws {
+        _ = try request(DDCProtocol.getVCP(.brightness), replyLength: DDCProtocol.vcpReplyLength) {
+            DDCProtocol.parseVCPReply($0, for: .brightness)
+        }
+    }
+
+    /// Sends a key and returns once the display has dealt with it.
+    ///
+    /// An accepted write only means the I2C hardware took the bytes. A display busy drawing its menu
+    /// may not have read them yet, and the next key would land on top. Waiting for an answer lets the
+    /// display set the pace, and notices a frozen one after a single key.
+    func sendKey(_ frame: [UInt8]) throws {
+        let now = clock.now(), last = memory.lastReply
+        if last == 0 || now - min(last, now) > 10_000 * DDCTiming.millisecond { try confirmAnswering() }
+        try send(frame, settle: timing.afterOSDKey)
+        try confirmAnswering()
+    }
+
     /// Sends a message that has no reply. Never repeated: the display may have acted on it.
     func send(_ frame: [UInt8], settle: UInt64) throws {
         guard DDCProtocol.isValidRequest(frame) else { throw DDCError.malformedRequest }
         // After a rest, hear a valid reply before changing anything.
-        if case .trial = health {
-            _ = try request(DDCProtocol.getVCP(.brightness), replyLength: DDCProtocol.vcpReplyLength) {
-                DDCProtocol.parseVCPReply($0, for: .brightness)
-            }
-        }
+        if case .trial = health { try confirmAnswering() }
         awaitReady()
         do {
             defer { quiet(for: settle) }
@@ -307,7 +329,7 @@ final class DDCBus: @unchecked Sendable {
         // One attempt is enough to learn whether a monitor that had stopped answering is back.
         let attempts: Int = if case .trial = health { 1 } else { max(timing.attempts, 1) }
         var lastError = DDCError.noReply
-        var answeredNull = false
+        var answeredNull = false, isStuck = false
         for attempt in 0..<attempts {
             awaitReady()
             do {
@@ -319,9 +341,11 @@ final class DDCBus: @unchecked Sendable {
                 if let parsed = parse(reply) {
                     DDCLog.logger.notice("\(self.key, privacy: .private(mask: .hash)) > \(DDCLog.hex(frame), privacy: .public) < \(DDCLog.hex(reply), privacy: .public)")
                     memory.withHealth { $0.recordReply() }
+                    memory.lastReply = clock.now()
                     return parsed
                 }
                 if DDCProtocol.isNullMessage(reply) { answeredNull = true }
+                isStuck = DDCProtocol.echoesRequest(reply)
                 lastError = .noReply
                 fail(frame, DDCLog.hex(reply), attempt: attempt)
             } catch let error as DDCError {
@@ -331,7 +355,7 @@ final class DDCBus: @unchecked Sendable {
         }
         // A null message is the display saying "nothing to report": it is alive.
         let now = clock.now()
-        memory.withHealth { if answeredNull { $0.recordReply() } else { $0.recordFailure(now: now) } }
+        memory.withHealth { if answeredNull { $0.recordReply() } else { $0.recordFailure(now: now, isStuck: isStuck) } }
         if case .resting = health {
             DDCLog.logger.error("\(self.key, privacy: .private(mask: .hash)) stopped giving valid replies; leaving it alone")
         }

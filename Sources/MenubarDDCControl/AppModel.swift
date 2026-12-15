@@ -21,6 +21,9 @@ final class AppModel {
     /// Whether this process has changed any gamma table; until then nothing needs restoring.
     @ObservationIgnored private var gammaTouched = false
     @ObservationIgnored private var screensAsleep = false
+    /// The channels were closed for sleep, so the next scan must open new ones.
+    @ObservationIgnored private var needsReconnect = false
+    @ObservationIgnored private var connections: Set<UInt64> = []
     @ObservationIgnored private var rescanTask: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
@@ -73,6 +76,7 @@ final class AppModel {
     /// Nothing is sent to a sleeping monitor; waking reconnects.
     private func screensSlept() {
         screensAsleep = true
+        needsReconnect = true
         rescanTask?.cancel()
         remote.invalidateConnection()
         for model in displays { model.display.ddc?.invalidate() }
@@ -85,8 +89,11 @@ final class AppModel {
             // Display changes arrive in bursts, and a monitor that is syncing to a new mode
             // should not be asked for dozens of settings meanwhile.
             try? await Task.sleep(for: .seconds(3))
+            while displays.contains(where: \.isBusy), !Task.isCancelled { try? await Task.sleep(for: .seconds(1)) }
             guard !Task.isCancelled else { return }
-            rescan()
+            // macOS posts the same notification when HDR headroom changes, which can be many times
+            // a minute. Only a real change is a reason to talk to the monitors.
+            if !needsReconnect, DisplayDirectory.connections() == connections { rebaseline() } else { rescan() }
         }
     }
 
@@ -105,6 +112,10 @@ final class AppModel {
 
     func rescan(reconnecting key: String? = nil) {
         remote.invalidateConnection()
+        if key == nil {
+            connections = DisplayDirectory.connections()
+            needsReconnect = false
+        }
         var next: [DisplayModel] = []
         for display in DisplayDirectory.externalDisplays() where Self.debugShows(display) {
             let model: DisplayModel

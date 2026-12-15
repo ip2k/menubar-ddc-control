@@ -22,7 +22,7 @@ public struct OSDKeySequence: Sendable {
     static let firstRepeat = 350
     static let slowRepeats = 6
     static let slowRepeat = 120
-    /// The bus adds its own gap after every key; this is the fastest the menu is driven.
+    /// Then as fast as the monitor answers after each key, about six a second at best.
     static let fastRepeat = 0
     /// A key-up that never arrives cannot drive the menu for ever.
     static let repeatLimit = 600

@@ -123,6 +123,14 @@ public enum DDCProtocol {
     /// "Nothing to report": the display is alive but busy, or does not know the code.
     static func isNullMessage(_ reply: [UInt8]) -> Bool { payload(ofReply: reply)?.isEmpty == true }
 
+    /// The display handed back a request, such as `7C 82 01 …` or `7C 84 03 …`, where a reply belongs.
+    /// A frozen PA27USD did this on 2026-12-11: its I2C hardware still acknowledged messages, but
+    /// nothing was processing them.
+    static func echoesRequest(_ reply: [UInt8]) -> Bool {
+        guard reply.count >= 3, payload(ofReply: reply) == nil else { return false }
+        return [[0x82, 0x01], [0x84, 0x03], [0x83, 0xF3]].contains(Array(reply[1...2]))
+    }
+
     /// Validates the reply's length byte and checksum and returns its payload.
     static func payload(ofReply reply: [UInt8]) -> [UInt8]? {
         guard reply.count >= 3, reply[0] == displayWriteAddress, reply[1] & 0x80 != 0 else { return nil }

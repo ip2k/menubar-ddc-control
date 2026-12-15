@@ -160,12 +160,12 @@ public final class DDCChannel: @unchecked Sendable {
         try writeVCP(code, value, settle: 0.25)
     }
 
-    /// Presses one key of the monitor's on-screen menu.
+    /// Presses one key of the monitor's on-screen menu and waits until the monitor has dealt with it.
     public func press(_ command: OSDCommand) throws {
         // Long enough to look at a menu between presses; after Exit, only for it to disappear.
         bus.noteOSD(activeFor: command == .exit ? 2 : 15)
         try queue.sync {
-            try onBus { try bus.send(DDCProtocol.setVCP(VCPCode(0xeb), command.rawValue), settle: bus.timing.afterOSDKey) }
+            try onBus { try bus.sendKey(DDCProtocol.setVCP(VCPCode(0xeb), command.rawValue)) }
         }
     }
 
@@ -218,7 +218,7 @@ public final class DDCChannel: @unchecked Sendable {
         queue.async { [self] in
             while let (code, value) = nextPendingWrite() {
                 do {
-                    try onBus { try writeOnBus(code, value, settle: nil) }
+                    try onBus { try writeOnBus(code, value, settle: 0.15) }
                 } catch DDCError.replaced {
                 } catch let error as DDCError {
                     onWriteError?(code, error)
