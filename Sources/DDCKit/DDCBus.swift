@@ -210,7 +210,13 @@ final class DDCBus: @unchecked Sendable {
         /// dropped, only the question a frozen display can fake might be left.
         private var doubtful: Set<VCPCode> = []
 
-        func noteBad(_ code: VCPCode) { lock.withLock { _ = doubtful.insert(code) } }
+        /// `repeated`: the display answered with a good reply to some earlier question.
+        func noteBad(_ code: VCPCode, repeated: VCPCode?) {
+            lock.withLock {
+                _ = doubtful.insert(code)
+                if let repeated { lastSound = repeated }
+            }
+        }
         private var repliedAt: UInt64 = 0
         private var answered = false
 
@@ -351,13 +357,20 @@ final class DDCBus: @unchecked Sendable {
     // MARK: Messages (call inside `exclusively`)
 
     func readVCP(_ code: VCPCode, attempts: Int? = nil) throws -> DDCProtocol.VCPReply {
+        try readVCP(code, attempts: attempts, onRepeat: { _ in })
+    }
+
+    private func readVCP(_ code: VCPCode, attempts: Int?, onRepeat: (VCPCode) -> Void) throws -> DDCProtocol.VCPReply {
+        var repeated: VCPCode?
         let reply: DDCProtocol.VCPReply
         do {
             reply = try request(DDCProtocol.getVCP(code), replyLength: DDCProtocol.vcpReplyLength, attempts: attempts) {
-                DDCProtocol.parseVCPReply($0, for: code)
+                if let other = DDCProtocol.codeAnswered(by: $0), other != code { repeated = other }
+                return DDCProtocol.parseVCPReply($0, for: code)
             }
         } catch {
-            memory.noteBad(code)
+            memory.noteBad(code, repeated: repeated)
+            if let repeated { onRepeat(repeated) }
             throw error
         }
         if case .value = reply { memory.noteSound(code, hasValue: true) } else { memory.noteSound(code, hasValue: false) }
@@ -374,21 +387,23 @@ final class DDCBus: @unchecked Sendable {
     /// This tells a display in trouble from one that merely has no answer for some other code.
     ///
     /// A bad reply to one question may be down to that code and the display's mode, so the others are
-    /// tried, until the display is rested. After a garbled reply the code it replied to last does not
-    /// count, as that could be an old reply.
+    /// tried, once each, until the display is rested. The code it replied to last is asked last, and
+    /// not at all if the display has just repeated an old reply instead of answering.
     func confirmAnswering() throws {
         let known = memory.questions
-        var failure: DDCError?
-        for code in hasKnownQuestion ? known.others : [.brightness] {
-            do { _ = try readVCP(code); return } catch let error as DDCError {
+        var failure: DDCError?, repeats = false
+        func ask(_ code: VCPCode) throws -> Bool {
+            do {
+                _ = try readVCP(code, attempts: failure == nil ? nil : 1, onRepeat: { _ in repeats = true })
+                return true
+            } catch let error as DDCError {
                 if failure == nil || error != .busy { failure = error }
                 if case .resting = health { throw error }
+                return false
             }
         }
-        if let last = known.last, failure == nil || failure == .busy {
-            _ = try readVCP(last)
-            return
-        }
+        for code in hasKnownQuestion ? known.others : [.brightness] where try ask(code) { return }
+        if let last = known.last, !repeats, try ask(last) { return }
         throw failure ?? .busy
     }
 

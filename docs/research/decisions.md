@@ -73,7 +73,7 @@ Every message goes through `DDCBus`, which validates it, keeps the minimum gap, 
 
 A monitor that fails three exchanges in a row is left alone for 30 s, doubling to 5 minutes. Null messages count as answers, since the PA32QCV leaves three neighbouring advertised codes unanswered.
 
-After each OSD key the app asks for the brightness and waits for a valid reply before the next key. This limits a held arrow to about six steps a second, where blind presses could reach fifteen. The slower rate was chosen because a freeze costs a power cycle. Loosen it only after watching real monitors.
+After each OSD key the app asks for the brightness and waits for a valid reply before the next key. This limits a held arrow to about five steps a second, where blind presses could reach fifteen. The slower rate was chosen because a freeze costs a power cycle. Loosen it only after watching real monitors.
 
 Held arrows are repeated single presses with one in flight. The monitor's own joystick switches to steps of ten in firmware, which DDC cannot trigger. Writing the value directly while the menu shows it was not attempted: the app cannot see which item is selected.
 

@@ -238,4 +238,20 @@ import Testing
         try? await Task.sleep(for: .milliseconds(1800))
         #expect(!model.ignoredCodes.contains(.brightness))
     }
+
+    /// The value was never sent, so the monitor did not ignore it.
+    @Test func aValueThatWasNotSentDoesNotDisableTheSlider() async {
+        let rig = Rig()
+        let model = model(rig)
+        await model.probe()
+        for value in 1...5 { model.set(.brightness, value); rig.channel.drain() }
+        rig.monitor.behave(FakeMonitor.null)
+        model.set(.brightness, 60)
+        rig.channel.drain()
+        rig.monitor.behave(FakeMonitor.healthy)
+        try? await Task.sleep(for: .milliseconds(1500))
+        #expect(!model.ignoredCodes.contains(.brightness) && model.canWrite)
+        #expect(model.readings[.brightness]?.current == 50)
+        #expect(model.message?.isProblem == true)
+    }
 }

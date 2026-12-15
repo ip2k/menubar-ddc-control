@@ -100,8 +100,19 @@ final class DisplayModel: Identifiable {
 
     private func configureChannel() {
         display.ddc?.onWriteError = { [weak self] code, error in
-            Task { @MainActor in self?.message = .problem("Couldn't set \(code): \(error)") }
+            Task { @MainActor in self?.writeFailed(code, error) }
         }
+    }
+
+    /// The value may never have been sent, so reading the old one back does not mean that the
+    /// monitor ignores the control.
+    private func writeFailed(_ code: VCPCode, _ error: DDCError) {
+        verifyTasks[code]?.cancel()
+        guard let ddc = display.ddc, isCurrent(ddc) else { return }
+        if ddc.restRemaining != nil { return stopUsingHardware() }
+        message = .problem("Couldn't set \(code): \(error)")
+        editedAt[code] = nil
+        scheduleReread()
     }
 
     // MARK: Reading
@@ -193,13 +204,13 @@ final class DisplayModel: Identifiable {
         // A connection that refuses every message, like the M1's HDMI port, is not a frozen monitor,
         // even when the same monitor answered over another cable.
         if let ddc = display.ddc, ddc.restRemaining != nil, ddc.hasAnswered, ddc.hasAccepted {
-            message = .problem("\(name) stopped giving valid replies, so nothing more is being sent to it. If its menu is frozen, switch the monitor off and on at its power switch, then click Refresh.")
+            message = .problem("\(name) stopped giving valid replies, so it is being left alone. If its menu is frozen, switch the monitor off and on at its power switch, then click Refresh.")
         }
     }
 
     /// The monitor may just be slow to wake, or starting after it was switched off and on: ask again
     /// a few times, ever less often. One that is being rested is left alone until the rest is over,
-    /// and then gets a single question.
+    /// and is then asked only whether it answers.
     private func retryProbe() {
         guard let ddc = display.ddc, probeRetries < Self.probeRetryLimit else { return }
         let delay = max(probeRetryDelay(probeRetries), ddc.restRemaining.map { $0 + 1 } ?? 0)
@@ -391,13 +402,13 @@ final class DisplayModel: Identifiable {
         return true
     }
 
-    /// Reads a control back once the writes stop. A monitor that acknowledges a write but keeps
-    /// its old value (the Edge's RGB gains) gets that control disabled rather than a slider that lies.
     private func cancelVerification() {
         verifyTasks.values.forEach { $0.cancel() }
         verifyTasks.removeAll()
     }
 
+    /// Reads a control back once the writes stop. A monitor that acknowledges a write but keeps
+    /// its old value (the Edge's RGB gains) gets that control disabled rather than a slider that lies.
     private func scheduleVerify(_ code: VCPCode, _ written: Int) {
         guard let ddc = display.ddc else { return }
         verifyTasks[code]?.cancel()

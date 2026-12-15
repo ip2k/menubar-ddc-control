@@ -505,6 +505,39 @@ struct Rig {
         }
     }
 
+    /// Another setting starts failing, and the slider's own code is the only one left that works.
+    @Test func aSliderKeepsWorkingWhenAnotherSettingFails() {
+        for bad in [{ @Sendable (_: [UInt8]) in [UInt8](repeating: 0, count: 11) }, FakeMonitor.garbage, FakeMonitor.null] {
+            let rig = Rig()
+            _ = rig.channel.readAll([.contrast, .brightness])
+            rig.monitor.behave { $0[2] == 0x12 ? bad($0) : FakeMonitor.healthy($0) }
+            for value in 1...30 { rig.channel.enqueueWrite(.brightness, UInt16(value)); rig.channel.drain() }
+            #expect(rig.monitor.writes.filter { $0[1] == 0x03 }.count == 30)
+            #expect(rig.channel.restRemaining == nil)
+        }
+    }
+
+    @Test func theLastSliderValueSurvivesABusyMonitor() {
+        let rig = Rig(), clock = rig.clock
+        _ = rig.channel.readAll([.brightness, .contrast])
+        for value in 1...5 { rig.channel.enqueueWrite(.brightness, UInt16(value)); rig.channel.drain() }
+        let ready = clock.now() + 3_000_000_000
+        rig.monitor.behave { clock.now() < ready ? FakeMonitor.null($0) : FakeMonitor.healthy($0) }
+        rig.channel.enqueueWrite(.brightness, 77)
+        rig.channel.drain()
+        #expect(rig.monitor.writes.contains(DDCProtocol.setVCP(.brightness, 77)))
+    }
+
+    /// Each question after the first gets one attempt, so a monitor that is not ready is not pestered.
+    @Test func aNullOnlyMonitorGetsFewQuestions() {
+        let rig = Rig()
+        _ = rig.channel.readAll([0x0B, 0x0C, 0x10, 0x12, 0x14, 0x16].map { VCPCode($0) })
+        rig.monitor.behave(FakeMonitor.null)
+        rig.monitor.clear()
+        _ = try? rig.channel.press(.down)
+        #expect(rig.monitor.writes.count <= 9)
+    }
+
     /// The lock file outlives a restart of the Mac, but the clock starts over.
     @Test func aKeyPressedBeforeARestartHoldsNothingUp() throws {
         let rig = Rig()

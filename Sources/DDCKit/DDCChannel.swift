@@ -303,12 +303,21 @@ public final class DDCChannel: @unchecked Sendable {
         }
         guard shouldSchedule else { return }
         queue.async { [self] in
+            var mayAskAgain = true
             while let (code, value) = nextPendingWrite() {
                 do {
                     // A write has no reply, so a drag could go on for long at a monitor that has frozen.
                     if unconfirmedWrites >= Self.unconfirmedWriteLimit {
-                        try onBus { try bus.confirmAnswering() }
+                        do {
+                            try onBus { try bus.confirmAnswering() }
+                        } catch where mayAskAgain && restRemaining == nil {
+                            // Perhaps just busy. Keep the value, unless there is a newer one, and ask once more.
+                            mayAskAgain = false
+                            lock.withLock { if pendingWrites[code] == nil, !isInvalidated { pendingWrites[code] = value } }
+                            continue
+                        }
                         unconfirmedWrites = 0
+                        mayAskAgain = true
                     }
                     unconfirmedWrites += 1
                     try onBus { try writeOnBus(code, value, settle: 0.15) }

@@ -163,6 +163,12 @@ public enum DDCProtocol {
         return .value(VCPReading(current: Int(p[6]) << 8 | Int(p[7]), maximum: Int(p[4]) << 8 | Int(p[5])))
     }
 
+    /// The code a well-formed Get VCP reply is about, whichever was asked for.
+    static func codeAnswered(by reply: [UInt8]) -> VCPCode? {
+        guard let p = payload(ofReply: reply), p.count == 8, p[0] == 0x02, p[1] <= 0x01 else { return nil }
+        return VCPCode(p[2])
+    }
+
     /// Parses one capabilities fragment: `E3 <offH> <offL> <data…>`. Empty data marks the end.
     public static func parseCapabilitiesFragment(_ reply: [UInt8], expectedOffset: Int) -> [UInt8]? {
         guard let p = payload(ofReply: reply), (3...35).contains(p.count), p[0] == 0xE3,
