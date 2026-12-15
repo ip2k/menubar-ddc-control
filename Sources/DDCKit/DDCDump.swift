@@ -69,8 +69,8 @@ extension DDCChannel {
         let codes = capabilities.map { Array($0.vcp.keys).sorted() } ?? DisplayState.restorableCodes
         var values: [DDCDump.Value] = []
         var unanswered: [String] = []
-        for code in codes {
-            if let reading = try? readVCP(code) {
+        for code in codes where Self.isReadable(code) {
+            if let reading = try? readInBulk(code) {
                 values.append(.init(code: code.description, name: profile?.name(code) ?? VCPNames.featureName(code), current: reading.current,
                                     maximum: reading.maximum, restorable: restorable.contains(code)))
             } else {

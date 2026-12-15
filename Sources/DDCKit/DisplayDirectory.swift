@@ -43,7 +43,7 @@ public enum DisplayDirectory {
                 return ExternalDisplay(id: id, identity: screen, ddc: nil, sharesIdentity: duplicate)
             }
             let match = services[index]
-            return ExternalDisplay(id: id, identity: match.identity, ddc: DDCChannel(service: match.service, label: "\(id)"))
+            return ExternalDisplay(id: id, identity: match.identity, ddc: DDCChannel(service: match.service, identity: match.identity, label: "\(id)"))
         }
         return displays.sorted { $0.isXeneonEdge && !$1.isXeneonEdge }
     }

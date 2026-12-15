@@ -1,85 +1,83 @@
 import Foundation
-import IOKit
 
-/// DDC/CI to one display over its IOAVService I2C bus.
+/// DDC/CI to one display.
 ///
-/// All bus traffic runs on one serial queue: DDC/CI allows a single outstanding
-/// transaction, and the monitor needs a pause after each message before it will answer.
+/// Calls run on one serial queue; `DDCBus` underneath validates every message, keeps the
+/// monitor's minimum gaps and excludes other processes.
 public final class DDCChannel: @unchecked Sendable {
-    private let service: CFTypeRef
+    private let bus: DDCBus
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var pendingWrites: [VCPCode: UInt16] = [:]
     private var flushScheduled = false
+    private var isInvalidated = false
+    /// Codes this connection did not answer for while the monitor was otherwise healthy.
+    private var unanswered: Set<VCPCode> = []
 
-    /// Pause after a write before the display is ready for the next message (DDC/CI §4.3 asks for 50 ms).
-    public var settleDelay: TimeInterval = 0.05
-    public var attempts = 3
     /// Called on the channel's queue when a queued write fails. Set it before enqueueing writes.
     public var onWriteError: (@Sendable (VCPCode, DDCError) -> Void)?
 
-    init(service: CFTypeRef, label: String) {
-        self.service = service
+    init(bus: DDCBus, label: String) {
+        self.bus = bus
         queue = DispatchQueue(label: "DDCKit.DDC.\(label)", qos: .userInitiated)
     }
 
-    /// One lock file shared by every process using DDCKit (the app and `ddc-control`).
-    /// Without it, two processes interleave transactions on the bus and read each other's
-    /// replies, which pass the checksum but belong to the wrong request.
-    private static let busLockDescriptor: Int32 = open(
-        FileManager.default.temporaryDirectory.appending(path: "DDCKit.lock").path, O_CREAT | O_RDWR, 0o600
-    )
-
-    private static let processBusLock = NSLock()
-
-    private func withBusLock<T>(_ body: () throws -> T) rethrows -> T {
-        Self.processBusLock.lock()
-        defer { Self.processBusLock.unlock() }
-        let fd = Self.busLockDescriptor
-        if fd >= 0 { flock(fd, LOCK_EX) }
-        defer { if fd >= 0 { flock(fd, LOCK_UN) } }
-        return try body()
+    convenience init(service: CFTypeRef, identity: EDIDIdentity, label: String) {
+        self.init(bus: DDCBus(key: "\(identity.vendor)-\(identity.model)-\(identity.serial)",
+                              transport: IOAVTransport(service: service)), label: label)
     }
 
-    // MARK: Blocking primitives (called on `queue`)
+    // MARK: Lifecycle
 
-    private func write(_ bytes: [UInt8]) throws {
-        guard let writeI2C = IOAV.writeI2C else { throw DDCError.unavailable }
-        var buffer = bytes
-        let rc = writeI2C(service, DDCProtocol.i2cAddress, DDCProtocol.hostSubaddress, &buffer, UInt32(buffer.count))
-        guard rc == kIOReturnSuccess else { throw DDCError.transport(rc) }
-    }
-
-    private func read(count: Int) throws -> [UInt8] {
-        guard let readI2C = IOAV.readI2C else { throw DDCError.unavailable }
-        var buffer = [UInt8](repeating: 0, count: count)
-        let rc = readI2C(service, DDCProtocol.i2cAddress, DDCProtocol.hostSubaddress, &buffer, UInt32(count))
-        guard rc == kIOReturnSuccess else { throw DDCError.transport(rc) }
-        return buffer
-    }
-
-    private func pause() { Thread.sleep(forTimeInterval: settleDelay) }
-
-    /// Sends a request and parses the reply, retrying because DDC replies are sometimes
-    /// dropped or garbled; the checksum is what tells a good reply from a bad one.
-    private func transactLocked<T>(_ request: [UInt8], replyLength: Int, parse: ([UInt8]) -> T?) throws -> T {
-        var lastError: DDCError = .noReply
-        for _ in 0..<max(attempts, 1) {
-            do {
-                try write(request)
-                pause()
-                if let parsed = parse(try read(count: replyLength)) { return parsed }
-                lastError = .noReply
-            } catch let error as DDCError {
-                lastError = error
-            }
-            pause()
+    /// Stops this channel for good. Work already queued on it fails without touching the bus,
+    /// so a replaced connection cannot keep talking alongside its successor.
+    public func invalidate() {
+        lock.withLock {
+            isInvalidated = true
+            pendingWrites.removeAll()
         }
-        throw lastError
     }
 
-    private func readVCPLocked(_ code: VCPCode) throws -> VCPReading {
-        let reply = try transactLocked(DDCProtocol.getVCP(code), replyLength: DDCProtocol.vcpReplyLength) {
+    /// Let one attempt through even if the monitor is being rested.
+    public func reconnect() {
+        bus.reconnect()
+        lock.withLock { unanswered.removeAll() }
+    }
+
+    /// Seconds before a monitor that stopped answering is tried again, or nil.
+    public var restRemaining: TimeInterval? { bus.restRemaining }
+    /// Seconds for which bulk reads should stay off the bus because the monitor's menu is in use.
+    public var osdQuietRemaining: TimeInterval? { bus.osdQuietRemaining }
+
+    private func onBus<T>(_ body: () throws -> T) throws -> T {
+        try bus.exclusively {
+            guard !lock.withLock({ isInvalidated }) else { throw DDCError.replaced }
+            return try body()
+        }
+    }
+
+    // MARK: Validation
+
+    /// Commands and stateful registers. A Get makes no sense for them and some have side effects.
+    /// ASUS's own software has no Get for E8, E9, EB and EC; 0F starts its calibration.
+    static let notReadable: Set<UInt8> = [0x01, 0x04, 0x05, 0x06, 0x08, 0x0A, 0x0F, 0x52, 0xB0, 0xE8, 0xE9, 0xEB, 0xEC]
+
+    public static func isReadable(_ code: VCPCode) -> Bool { !notReadable.contains(code.rawValue) }
+
+    static func isWritable(_ code: VCPCode, _ value: UInt16) -> Bool {
+        switch code.rawValue {
+        case 0x04, 0x05, 0x06, 0x08: value == 1
+        case 0xEB: OSDCommand(rawValue: value) != nil
+        // ASUS reset and calibration commands, and registers that are only ever read.
+        case 0x0F, 0xE8, 0xEC, 0xE9, 0xEF, 0xFF: false
+        default: true
+        }
+    }
+
+    // MARK: On the bus
+
+    private func readOnBus(_ code: VCPCode) throws -> VCPReading {
+        let reply = try bus.request(DDCProtocol.getVCP(code), replyLength: DDCProtocol.vcpReplyLength) {
             DDCProtocol.parseVCPReply($0, for: code)
         }
         switch reply {
@@ -88,32 +86,99 @@ public final class DDCChannel: @unchecked Sendable {
         }
     }
 
+    private func writeOnBus(_ code: VCPCode, _ value: UInt16, settle: TimeInterval?) throws {
+        guard Self.isWritable(code, value) else { throw DDCError.refused(code, value) }
+        let gap = max(bus.timing.settle(after: code), UInt64((settle ?? 0) * 1e9))
+        try bus.send(DDCProtocol.setVCP(code, value), settle: gap)
+        // A new mode can make other settings available.
+        if gap > bus.timing.afterWrite { lock.withLock { unanswered.removeAll() } }
+    }
+
     // MARK: Public API
 
     public func readVCP(_ code: VCPCode) throws -> VCPReading {
-        try queue.sync { try withBusLock { try readVCPLocked(code) } }
+        guard Self.isReadable(code) else { throw DDCError.notReadable(code) }
+        return try queue.sync { try onBus { try readOnBus(code) } }
     }
 
-    public func writeVCP(_ code: VCPCode, _ value: UInt16) throws {
-        try queue.sync {
-            try withBusLock {
-                try write(DDCProtocol.setVCP(code, value))
-                pause()
+    /// For reading many codes: skips the ones this connection already failed to answer for.
+    func readInBulk(_ code: VCPCode) throws -> VCPReading {
+        if lock.withLock({ unanswered.contains(code) }) { throw DDCError.unsupported(code) }
+        do { return try readVCP(code) } catch {
+            switch error as? DDCError {
+            case .unsupported, .noReply: lock.withLock { _ = unanswered.insert(code) }
+            default: break
             }
+            throw error
+        }
+    }
+
+    /// Codes in neither set were not asked for, because the read was cut short.
+    public struct BulkReading: Sendable {
+        public var values: [VCPCode: VCPReading] = [:]
+        public var unanswered: Set<VCPCode> = []
+    }
+
+    /// Reads `codes` in order. Gives way to the monitor's own menu, and stops as soon as the
+    /// monitor is being rested or the connection is replaced. Never writes.
+    public func readAll(_ codes: [VCPCode]) async -> BulkReading {
+        var result = BulkReading()
+        for code in codes where Self.isReadable(code) {
+            while let quiet = osdQuietRemaining {
+                try? await Task.sleep(for: .seconds(quiet))
+                if Task.isCancelled { return result }
+            }
+            do { result.values[code] = try readInBulk(code) } catch DDCError.resting, DDCError.replaced { break } catch {
+                result.unanswered.insert(code)
+            }
+        }
+        return result
+    }
+
+    /// Returns once the display accepted the bytes; `settle` extends the pause before the next message.
+    public func writeVCP(_ code: VCPCode, _ value: UInt16, settle: TimeInterval? = nil) throws {
+        try queue.sync { try onBus { try writeOnBus(code, value, settle: settle) } }
+    }
+
+    /// A write for a code and value that did not come from the app's own controls: the display
+    /// must advertise the code, and the value must be one it accepts now.
+    public func writeChecked(_ code: VCPCode, _ value: UInt16, identity: EDIDIdentity, capabilities: Capabilities) throws {
+        guard capabilities.supports(code) else { throw DDCError.unsupported(code) }
+        // Commands have no current value to check against; `writeVCP` knows their exact values.
+        if Self.isReadable(code) {
+            let reading = try readVCP(code)
+            let accepted: Bool
+            if let profile = ProArtProfile(identity: identity, capabilities: capabilities) {
+                accepted = profile.accepts(code, value: Int(value), reading: reading)
+            } else if let options = capabilities.vcp[code], !options.isEmpty {
+                accepted = options.contains { UInt16($0) == value }
+            } else {
+                accepted = reading.maximum == 0 || Int(value) <= reading.maximum
+            }
+            guard accepted else { throw DDCError.refused(code, value) }
+        }
+        try writeVCP(code, value, settle: 0.25)
+    }
+
+    /// Presses one key of the monitor's on-screen menu.
+    public func press(_ command: OSDCommand) throws {
+        // Long enough to look at a menu between presses; after Exit, only for it to disappear.
+        bus.noteOSD(activeFor: command == .exit ? 2 : 15)
+        try queue.sync {
+            try onBus { try bus.send(DDCProtocol.setVCP(VCPCode(0xeb), command.rawValue), settle: bus.timing.afterOSDKey) }
         }
     }
 
     /// Keep a packed register's other byte or flags intact, including changes made via the OSD.
     public func editField(_ code: VCPCode, mask: Int, bits: Int, profile: ProArtProfile) throws -> VCPReading {
         try queue.sync {
-            try withBusLock {
-                let current = try readVCPLocked(code)
+            try onBus {
+                let current = try readOnBus(code)
                 guard let value = profile.fieldValue(code, mask: mask, bits: bits, reading: current)
                 else { throw DDCError.unsupported(code) }
                 if value == current.current { return current }
-                try write(DDCProtocol.setVCP(code, UInt16(value)))
-                Thread.sleep(forTimeInterval: max(settleDelay, 0.25))
-                return try readVCPLocked(code)
+                try writeOnBus(code, UInt16(value), settle: 0.25)
+                return try readOnBus(code)
             }
         }
     }
@@ -122,46 +187,39 @@ public final class DDCChannel: @unchecked Sendable {
     public func capabilities() throws -> Capabilities {
         try queue.sync {
             var bytes: [UInt8] = []
-            while bytes.count < 4096 {
+            while true {
                 let offset = bytes.count
-                let fragment = try withBusLock {
-                    try transactLocked(DDCProtocol.capabilitiesRequest(offset: offset),
-                                       replyLength: DDCProtocol.capabilitiesChunkReadLength) {
+                guard offset < 4096 else { throw DDCError.noReply }
+                let fragment = try onBus {
+                    try bus.request(DDCProtocol.capabilitiesRequest(offset: offset),
+                                    replyLength: DDCProtocol.capabilitiesChunkReadLength) {
                         DDCProtocol.parseCapabilitiesFragment($0, expectedOffset: offset)
                     }
                 }
                 if fragment.isEmpty { break }
                 bytes += fragment
             }
-            let text = String(decoding: bytes.filter { $0 != 0 }, as: UTF8.self)
-            return Capabilities(parsing: text)
+            let capabilities = Capabilities(parsing: String(decoding: bytes.filter { $0 != 0 }, as: UTF8.self))
+            guard !capabilities.vcp.isEmpty else { throw DDCError.noReply }
+            return capabilities
         }
     }
 
     /// Queues a write that may be superseded: while a write is in flight, later values for
     /// the same code replace earlier ones, so dragging a slider sends only the latest value.
     public func enqueueWrite(_ code: VCPCode, _ value: UInt16) {
-        lock.lock()
-        pendingWrites[code] = value
-        let shouldSchedule = !flushScheduled
-        flushScheduled = true
-        lock.unlock()
+        let shouldSchedule = lock.withLock {
+            guard !isInvalidated else { return false }
+            pendingWrites[code] = value
+            defer { flushScheduled = true }
+            return !flushScheduled
+        }
         guard shouldSchedule else { return }
         queue.async { [self] in
-            while true {
-                lock.lock()
-                guard let (code, value) = pendingWrites.min(by: { $0.key < $1.key }) else {
-                    flushScheduled = false
-                    lock.unlock()
-                    return
-                }
-                pendingWrites[code] = nil
-                lock.unlock()
+            while let (code, value) = nextPendingWrite() {
                 do {
-                    try withBusLock {
-                        try write(DDCProtocol.setVCP(code, value))
-                        pause()
-                    }
+                    try onBus { try writeOnBus(code, value, settle: nil) }
+                } catch DDCError.replaced {
                 } catch let error as DDCError {
                     onWriteError?(code, error)
                 } catch {}
@@ -169,12 +227,19 @@ public final class DDCChannel: @unchecked Sendable {
         }
     }
 
+    private func nextPendingWrite() -> (VCPCode, UInt16)? {
+        lock.withLock {
+            guard let next = pendingWrites.min(by: { $0.key < $1.key }) else {
+                flushScheduled = false
+                return nil
+            }
+            pendingWrites[next.key] = nil
+            return (next.key, next.value)
+        }
+    }
+
     /// Waits until queued writes have been sent.
     public func drain() {
-        queue.sync {}
-        lock.lock()
-        let busy = flushScheduled
-        lock.unlock()
-        if busy { drain() }
+        repeat { queue.sync {} } while lock.withLock { flushScheduled }
     }
 }

@@ -46,7 +46,7 @@ extension DDCChannel {
     public func captureState(profile: ProArtProfile? = nil, supported: (VCPCode) -> Bool = { _ in true }) -> DisplayState {
         var values: [UInt8: Int] = [:]
         for code in profile?.settings ?? DisplayState.restorableCodes where supported(code) {
-            if let reading = try? readVCP(code) { values[code.rawValue] = reading.current }
+            if let reading = try? readInBulk(code) { values[code.rawValue] = reading.current }
         }
         return DisplayState(values: values)
     }

@@ -93,9 +93,14 @@ do {
         print("\(reading.current) (max \(reading.maximum))")
     case "set":
         guard arguments.count == 3, let value = UInt16(arguments[2]) else { fail(usage) }
-        let ddc = channel(target())
+        let display = target()
+        let ddc = channel(display)
         let code = parseCode(arguments[1])
-        try ddc.writeVCP(code, value)
+        try ddc.writeChecked(code, value, identity: display.identity, capabilities: ddc.capabilities())
+        guard DDCChannel.isReadable(code) else {
+            print("\(code) sent")
+            break
+        }
         let reading = try ddc.readVCP(code)
         print("\(code) now \(reading.current) (max \(reading.maximum))")
     case "profiles":

@@ -44,7 +44,7 @@ struct MenuContent: View {
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
         .background(FitWindowToContent(height: contentHeight))
-        .task(id: app.selected?.id) { await app.selected?.refresh() }
+        .task(id: app.selected?.id) { await app.selected?.refresh(everything: false) }
     }
 
     @ViewBuilder private var header: some View {

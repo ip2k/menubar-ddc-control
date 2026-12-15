@@ -45,6 +45,14 @@ public enum DDCError: Error, Equatable, CustomStringConvertible {
     case transport(Int32)
     case noReply
     case unsupported(VCPCode)
+    /// The monitor stopped giving valid replies, so nothing is sent for a while.
+    case resting(seconds: Int)
+    /// The connection this channel belonged to has been replaced.
+    case replaced
+    /// A command such as a reset: it has no value to read, and is never polled.
+    case notReadable(VCPCode)
+    case refused(VCPCode, UInt16)
+    case malformedRequest
 
     public var description: String {
         switch self {
@@ -52,6 +60,11 @@ public enum DDCError: Error, Equatable, CustomStringConvertible {
         case .transport(let rc): String(format: "I2C transfer failed (IOReturn 0x%08X)", UInt32(bitPattern: rc))
         case .noReply: "The display did not answer"
         case .unsupported(let code): "The display does not support VCP \(code)"
+        case .resting(let seconds): "The display stopped giving valid replies; trying again in \(seconds) s. If its menu is frozen, switch it off and on"
+        case .replaced: "The display was reconnected"
+        case .notReadable(let code): "VCP \(code) is a command and has no value to read"
+        case .refused(let code, let value): "Refused to send \(value) to VCP \(code)"
+        case .malformedRequest: "Refused to send a malformed DDC/CI message"
         }
     }
 }
@@ -64,6 +77,10 @@ public enum DDCError: Error, Equatable, CustomStringConvertible {
 public enum DDCProtocol {
     public static let i2cAddress: UInt32 = 0x37
     public static let hostSubaddress: UInt32 = 0x51
+    /// A reply is a plain read from the display. Passing the source byte 0x51 here, as earlier
+    /// versions did, asks for a register read, which is not a DDC/CI message. ASUS's own macOS
+    /// library and MonitorControl pass 0.
+    public static let replyOffset: UInt32 = 0
     static let displayWriteAddress: UInt8 = 0x6E
     /// Replies are checksummed as if addressed to the "virtual host" 0x50.
     static let virtualHostAddress: UInt8 = 0x50
@@ -89,6 +106,23 @@ public enum DDCProtocol {
         frame([0xF3, UInt8((offset >> 8) & 0xFF), UInt8(offset & 0xFF)])
     }
 
+    /// The last check before the wire: a known opcode, its exact length, and a correct checksum.
+    static func isValidRequest(_ frame: [UInt8]) -> Bool {
+        guard frame.count >= 3, frame[0] == 0x80 | UInt8(clamping: frame.count - 2) else { return false }
+        let payloadLength: Int
+        switch frame[1] {
+        case 0x01: payloadLength = 2
+        case 0x03: payloadLength = 4
+        case 0xF3: payloadLength = 3
+        default: return false
+        }
+        return frame.count == payloadLength + 2
+            && frame.dropLast().reduce(displayWriteAddress ^ UInt8(hostSubaddress), ^) == frame.last
+    }
+
+    /// "Nothing to report": the display is alive but busy, or does not know the code.
+    static func isNullMessage(_ reply: [UInt8]) -> Bool { payload(ofReply: reply)?.isEmpty == true }
+
     /// Validates the reply's length byte and checksum and returns its payload.
     static func payload(ofReply reply: [UInt8]) -> [UInt8]? {
         guard reply.count >= 3, reply[0] == displayWriteAddress, reply[1] & 0x80 != 0 else { return nil }
@@ -106,15 +140,17 @@ public enum DDCProtocol {
 
     /// Parses a "Get VCP Feature" reply: `02 <result> <code> <type> <maxH> <maxL> <curH> <curL>`.
     public static func parseVCPReply(_ reply: [UInt8], for code: VCPCode) -> VCPReply? {
-        guard let p = payload(ofReply: reply), p.count >= 8, p[0] == 0x02, p[2] == code.rawValue else { return nil }
-        if p[1] != 0x00 { return .unsupported }
+        guard let p = payload(ofReply: reply), p.count == 8, p[0] == 0x02, p[1] <= 0x01, p[2] == code.rawValue else { return nil }
+        if p[1] == 0x01 { return .unsupported }
         return .value(VCPReading(current: Int(p[6]) << 8 | Int(p[7]), maximum: Int(p[4]) << 8 | Int(p[5])))
     }
 
     /// Parses one capabilities fragment: `E3 <offH> <offL> <data…>`. Empty data marks the end.
     public static func parseCapabilitiesFragment(_ reply: [UInt8], expectedOffset: Int) -> [UInt8]? {
-        guard let p = payload(ofReply: reply), p.count >= 3, p[0] == 0xE3,
+        guard let p = payload(ofReply: reply), (3...35).contains(p.count), p[0] == 0xE3,
               Int(p[1]) << 8 | Int(p[2]) == expectedOffset else { return nil }
-        return Array(p[3...])
+        let data = Array(p[3...])
+        // The string is ASCII; some displays pad the end with zeros.
+        return data.allSatisfy({ $0 == 0 || $0 == 9 || $0 == 10 || $0 == 13 || (0x20...0x7E).contains($0) }) ? data : nil
     }
 }

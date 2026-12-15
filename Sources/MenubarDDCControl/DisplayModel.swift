@@ -54,6 +54,8 @@ final class DisplayModel: Identifiable {
 
     @ObservationIgnored weak var app: AppModel?
     @ObservationIgnored private var editedAt: [VCPCode: Date] = [:]
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshCoversEverything = false
     @ObservationIgnored private var rereadTask: Task<Void, Never>?
     @ObservationIgnored private var verifyTasks: [VCPCode: Task<Void, Never>] = [:]
 
@@ -73,13 +75,15 @@ final class DisplayModel: Identifiable {
 
     var proArt: ProArtProfile? { ProArtProfile(identity: display.identity, capabilities: capabilities) }
 
+    /// Capabilities are kept: they belong to the monitor, and reading them takes some thirty exchanges.
     func replace(display newDisplay: ExternalDisplay) {
+        display.ddc?.invalidate()
+        refreshTask = nil
         rereadTask?.cancel()
         verifyTasks.values.forEach { $0.cancel() }
         readings.removeAll()
         lastDump = nil
         info.removeAll()
-        capabilities = nil
         link = .probing
         display = newDisplay
         configureChannel()
@@ -109,61 +113,93 @@ final class DisplayModel: Identifiable {
             return
         }
         link = .probing
-        let (caps, brightness) = await Task.detached {
-            (try? ddc.capabilities(), try? ddc.readVCP(.brightness))
+        let known = capabilities
+        let (caps, brightness, answers) = await Task.detached { () -> (Capabilities?, VCPReading?, Bool) in
+            let fresh = known == nil ? try? ddc.capabilities() : nil
+            do {
+                return (known ?? fresh, try ddc.readVCP(.brightness), true)
+            } catch DDCError.unsupported {
+                return (known ?? fresh, nil, true)
+            } catch {
+                return (known ?? fresh, nil, fresh != nil)
+            }
         }.value
         guard display.ddc === ddc else { return }
-        guard caps?.vcp.isEmpty == false || brightness != nil else {
-            link = .softwareOnly
+        capabilities = caps
+        guard answers else {
+            stopUsingHardware()
             return
         }
-        capabilities = caps
+        if let brightness { readings[.brightness] = brightness }
+        // Read-only, and before `link` becomes `.hardware`, so nothing can have been written yet.
+        guard await readSettings(settingCodes, from: ddc) else { return }
         if launchState == nil {
-            // Read-only, and before `link` becomes `.hardware`, so nothing can have been written yet.
-            let profile = proArt
-            let state = await Task.detached { ddc.captureState(profile: profile) { caps?.supports($0) ?? true } }.value
-            guard display.ddc === ddc else { return }
+            let restorable = proArt?.settings ?? DisplayState.restorableCodes
+            let state = DisplayState(values: Dictionary(uniqueKeysWithValues: restorable.compactMap { code in
+                readings[code].map { (code.rawValue, $0.current) }
+            }))
             if !state.values.isEmpty {
                 launchState = state
                 app?.recordOriginal(state, profile: launchProfile, for: self)
             }
         }
-        if let brightness { readings[.brightness] = brightness }
         link = .hardware
         message = nil
-        await refresh()
         var infoCodes = Self.infoCodes.filter { caps?.supports($0) ?? true }
-        if let firmware = proArt?.firmwareCode { infoCodes.append(firmware) }
-        let facts = await Self.read(infoCodes, from: ddc)
-        if display.ddc === ddc { info = facts }
+        if let firmware = proArt?.firmwareCode, caps?.supports(firmware) ?? true { infoCodes.append(firmware) }
+        let facts = await Task.detached { [infoCodes] in await ddc.readAll(infoCodes) }.value
+        if display.ddc === ddc { info = facts.values }
     }
 
-    /// Re-reads the live controls, keeping values the user changed in the last moment so a
-    /// slider being dragged does not jump back.
-    func refresh() async {
+    /// The monitor is being rested after invalid replies, or never answered.
+    private func stopUsingHardware() {
+        link = .softwareOnly
+        if display.ddc?.restRemaining != nil {
+            message = .problem("\(name) stopped giving valid replies, so nothing more is being sent to it. If its menu is frozen, switch the monitor off and on at its power switch, then click Refresh.")
+        }
+    }
+
+    private var settingCodes: [VCPCode] {
+        Set(Self.liveCodes + (proArt?.settings ?? [])).sorted().filter { code in
+            capabilities.map { $0.vcp.isEmpty || $0.supports(code) } ?? true
+        }
+    }
+
+    /// Re-reads the controls, keeping values the user changed in the last moment so a slider
+    /// being dragged does not jump back. `everything` includes the settings only the Settings
+    /// window shows. Callers share a read already under way instead of adding another.
+    /// `afterChange` is for callers that just wrote: an older read would not show the result.
+    func refresh(everything: Bool = true, afterChange: Bool = false) async {
         guard link == .hardware, let ddc = display.ddc else { return }
-        let live = Set(Self.liveCodes + (proArt?.settings ?? [])).sorted()
-        let codes = live.filter { code in capabilities.map { $0.vcp.isEmpty || $0.supports(code) } ?? true }
-        let fresh = await Self.read(codes, from: ddc)
-        guard display.ddc === ddc else { return }
-        let cutoff = Date.now.addingTimeInterval(-1.5)
-        for code in codes where fresh[code] == nil && (editedAt[code] ?? .distantPast) < cutoff {
-            readings[code] = nil
+        while let running = refreshTask {
+            let sufficient = !afterChange && (refreshCoversEverything || !everything)
+            await running.value
+            if sufficient || display.ddc !== ddc { return }
         }
-        for (code, reading) in fresh where (editedAt[code] ?? .distantPast) < cutoff {
-            readings[code] = reading
+        guard link == .hardware else { return }
+        let codes = everything ? settingCodes : settingCodes.filter { Self.liveCodes.contains($0) }
+        refreshCoversEverything = everything
+        let task = Task {
+            _ = await readSettings(codes, from: ddc)
+            if display.ddc === ddc { refreshTask = nil }
         }
-        syncReferenceWhitePoint()
+        refreshTask = task
+        await task.value
     }
 
-    private static func read(_ codes: [VCPCode], from ddc: DDCChannel) async -> [VCPCode: VCPReading] {
-        await Task.detached {
-            var result: [VCPCode: VCPReading] = [:]
-            for code in codes {
-                if let reading = try? ddc.readVCP(code) { result[code] = reading }
-            }
-            return result
-        }.value
+    /// Returns false when the monitor stopped answering or the connection was replaced.
+    private func readSettings(_ codes: [VCPCode], from ddc: DDCChannel) async -> Bool {
+        let fresh = await Task.detached { await ddc.readAll(codes) }.value
+        guard display.ddc === ddc else { return false }
+        let cutoff = Date.now.addingTimeInterval(-1.5)
+        for code in fresh.unanswered where (editedAt[code] ?? .distantPast) < cutoff { readings[code] = nil }
+        for (code, reading) in fresh.values where (editedAt[code] ?? .distantPast) < cutoff { readings[code] = reading }
+        syncReferenceWhitePoint()
+        guard ddc.restRemaining == nil else {
+            stopUsingHardware()
+            return false
+        }
+        return true
     }
 
     private func scheduleReread(after delay: Duration = .milliseconds(600)) {
@@ -171,7 +207,7 @@ final class DisplayModel: Identifiable {
         rereadTask = Task {
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
-            await refresh()
+            await refresh(afterChange: true)
         }
     }
 
@@ -288,6 +324,7 @@ final class DisplayModel: Identifiable {
             let reply = await Task.detached { try? ddc.readVCP(code) }.value
             guard !Task.isCancelled, display.ddc === ddc else { return }
             guard let actual = reply else {
+                if ddc.restRemaining != nil { return stopUsingHardware() }
                 if let proArt {
                     readings[code] = nil
                     message = .problem("Couldn’t verify \(proArt.name(code)). Refresh to read it again.")
@@ -426,7 +463,7 @@ final class DisplayModel: Identifiable {
             await Task.detached { ddc.drain() }.value
             await body()
             editedAt = [:]
-            await refresh()
+            await refresh(afterChange: true)
             isBusy = false
         }
     }

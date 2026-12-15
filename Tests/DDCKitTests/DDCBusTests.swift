@@ -1,0 +1,419 @@
+import Foundation
+import Testing
+@testable import DDCKit
+
+/// Time that only moves when something sleeps or the bus is used.
+final class FakeClock: BusClock, @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: UInt64 = 1_000_000_000
+    func now() -> UInt64 { lock.withLock { time } }
+    func sleep(nanoseconds: UInt64) { lock.withLock { time += nanoseconds } }
+    func advance(seconds: Double) { sleep(nanoseconds: UInt64(seconds * 1e9)) }
+}
+
+final class FakeArbiter: BusArbiter, @unchecked Sendable {
+    private let lock = NSRecursiveLock()
+    private var table: [String: UInt64] = [:]
+    func acquire() { lock.lock() }
+    func release() { lock.unlock() }
+    func readyAt(_ key: String) -> UInt64 { table[key] ?? 0 }
+    func setReadyAt(_ key: String, _ time: UInt64) { table[key] = time }
+}
+
+/// A monitor that records when each operation starts and ends. Transfers take 2 ms.
+final class FakeMonitor: DDCTransport, @unchecked Sendable {
+    enum Operation: Equatable { case write([UInt8]), read(Int) }
+    struct Entry { var operation: Operation; var start, end: UInt64 }
+
+    private let lock = NSLock()
+    private let clock: FakeClock
+    private var entries: [Entry] = []
+    private var lastRequest: [UInt8] = []
+    private var answer: @Sendable ([UInt8]) -> [UInt8]
+    private var writeError: DDCError?
+
+    init(_ clock: FakeClock, answer: @escaping @Sendable ([UInt8]) -> [UInt8] = FakeMonitor.healthy) {
+        self.clock = clock
+        self.answer = answer
+    }
+
+    var log: [Entry] { lock.withLock { entries } }
+    var writes: [[UInt8]] { log.compactMap { if case .write(let bytes) = $0.operation { bytes } else { nil } } }
+    func clear() { lock.withLock { entries.removeAll() } }
+    func behave(_ next: @escaping @Sendable ([UInt8]) -> [UInt8]) { lock.withLock { answer = next } }
+    func failWrites(_ error: DDCError?) { lock.withLock { writeError = error } }
+
+    private func record(_ operation: Operation) {
+        let start = clock.now()
+        clock.sleep(nanoseconds: 2_000_000)
+        entries.append(Entry(operation: operation, start: start, end: clock.now()))
+    }
+
+    func write(_ frame: [UInt8]) throws {
+        try lock.withLock {
+            record(.write(frame))
+            lastRequest = frame
+            if let writeError { throw writeError }
+        }
+    }
+
+    func read(count: Int) throws -> [UInt8] {
+        lock.withLock {
+            record(.read(count))
+            let reply = answer(lastRequest)
+            return Array((reply + [UInt8](repeating: 0, count: count)).prefix(count))
+        }
+    }
+
+    static func reply(_ payload: [UInt8]) -> [UInt8] {
+        let body = [0x6E, 0x80 | UInt8(payload.count)] + payload
+        return body + [body.reduce(0x50, ^)]
+    }
+
+    static let caps = Array("(prot(monitor)type(LCD)model(PA27USD)vcp(04 10 12 60(11 12) E3(01 05) EB(00 01) EC(01 FF))mccs_ver(2.2))".utf8)
+
+    @Sendable static func healthy(_ request: [UInt8]) -> [UInt8] {
+        switch request[1] {
+        case 0x01: return reply([0x02, 0, request[2], 0, 0, 100, 0, 50])
+        case 0xF3:
+            let offset = Int(request[2]) << 8 | Int(request[3])
+            return reply([0xE3, request[2], request[3]] + caps.dropFirst(offset).prefix(32))
+        default: return []
+        }
+    }
+    @Sendable static func garbage(_: [UInt8]) -> [UInt8] { [0x6E, 0x88, 0x02, 0x00, 0x60, 0x00, 0x1E, 0x1E, 0xFF, 0xFF, 0x00] }
+    @Sendable static func null(_: [UInt8]) -> [UInt8] { [0x6E, 0x80, 0xBE] }
+}
+
+struct Rig {
+    let clock = FakeClock()
+    let monitor: FakeMonitor
+    let arbiter = FakeArbiter()
+    let memory = DDCBus.Memory()
+    let channel: DDCChannel
+
+    init(_ answer: @escaping @Sendable ([UInt8]) -> [UInt8] = FakeMonitor.healthy) {
+        monitor = FakeMonitor(clock, answer: answer)
+        channel = DDCChannel(bus: DDCBus(key: "t", transport: monitor, clock: clock, arbiter: arbiter, memory: memory), label: "t")
+    }
+
+    /// A second connection to the same monitor, as after a rescan or from the CLI.
+    func reconnected() -> DDCChannel {
+        DDCChannel(bus: DDCBus(key: "t", transport: monitor, clock: clock, arbiter: arbiter, memory: memory), label: "t2")
+    }
+
+    /// The smallest pause between the end of one operation and the start of the next, in ms.
+    var smallestGap: Double {
+        let log = monitor.log
+        return zip(log, log.dropFirst()).map { Double($1.start - $0.end) / 1e6 }.min() ?? .infinity
+    }
+}
+
+@Suite struct BusTiming {
+    let proArt = ProArtProfile(identity: .init(vendor: 0x06b3, model: 1, serial: 1, name: "PA32QCV"),
+                               capabilities: Capabilities(parsing: "(vcp(10 E3(01 05) F7))"))!
+
+    /// The regression: a good reply used to be followed at once by the next request.
+    @Test func everyPathKeepsTheMinimumGap() async throws {
+        let rig = Rig()
+        _ = try rig.channel.capabilities()
+        _ = await rig.channel.readAll([.brightness, .contrast, .sharpness])
+        try rig.channel.writeVCP(.brightness, 40)
+        _ = try rig.channel.readVCP(.brightness)
+        _ = try rig.channel.editField(VCPCode(0xF7), mask: 0xFF, bits: 1, profile: proArt)
+        for command in [OSDCommand.open, .up, .up, .exit] { try rig.channel.press(command) }
+        for value in 0..<5 { rig.channel.enqueueWrite(.brightness, UInt16(value)); rig.channel.drain() }
+        _ = rig.channel.restore(DisplayState(values: [0x10: 20, 0xE3: 0x0500]), allowColorDefaults: false, profile: proArt)
+        #expect(rig.monitor.log.count > 40)
+        #expect(rig.smallestGap >= 50)
+    }
+
+    @Test func gapHoldsAcrossConnectionsAndRetries() throws {
+        let rig = Rig(FakeMonitor.garbage)
+        _ = try? rig.channel.readVCP(.brightness)
+        rig.monitor.behave(FakeMonitor.healthy)
+        _ = try rig.reconnected().readVCP(.brightness)
+        #expect(rig.smallestGap >= 50)
+    }
+
+    @Test func failedWriteIsNotRepeatedAndStillPauses() throws {
+        let rig = Rig()
+        rig.monitor.failWrites(.transport(-1))
+        #expect(throws: DDCError.transport(-1)) { try rig.channel.writeVCP(.brightness, 10) }
+        #expect(rig.monitor.writes.count == 1)
+        rig.monitor.failWrites(nil)
+        _ = try rig.channel.readVCP(.brightness)
+        let log = rig.monitor.log
+        #expect(log[1].start - log[0].end >= 200_000_000)
+    }
+
+    @Test func modeChangesSettleBeforeTheNextMessage() throws {
+        let rig = Rig()
+        for (code, seconds) in [(VCPCode(0xE3), 1.0), (VCPCode(0x60), 2.5)] {
+            try rig.channel.writeVCP(code, 0x11)
+            let end = rig.monitor.log.last!.end
+            _ = try rig.reconnected().readVCP(.brightness)
+            let next = rig.monitor.log.first { $0.start >= end }!
+            #expect(Double(next.start - end) / 1e9 >= seconds)
+        }
+    }
+
+    @Test func implausibleReadyTimeFromBeforeARestartIsIgnored() throws {
+        let rig = Rig()
+        rig.arbiter.setReadyAt("t", .max)
+        _ = try rig.channel.readVCP(.brightness)
+        #expect(rig.clock.now() < 2_000_000_000)
+    }
+
+    @Test func lockFileSharesReadyTimes() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "ddc-\(UUID().uuidString).lock")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let a = FileBusArbiter(url: url), b = FileBusArbiter(url: url)
+        a.acquire(); a.setReadyAt("x", 123_456); a.setReadyAt("y", 7); a.release()
+        b.acquire(); b.setReadyAt("y", 8); b.release()
+        a.acquire()
+        #expect(a.readyAt("x") == 123_456)
+        #expect(a.readyAt("y") == 8)
+        a.release()
+    }
+}
+
+@Suite struct BusHealth {
+    @Test func stopsTalkingToAMonitorThatGivesGarbage() async throws {
+        let rig = Rig(FakeMonitor.garbage)
+        let codes = (0x60...0x90).map { VCPCode(UInt8($0)) }
+        let result = await rig.channel.readAll(codes.filter { $0.rawValue != 0x60 })
+        #expect(result.values.isEmpty)
+        #expect(rig.monitor.writes.count == DDCHealth.failureLimit * 3)
+        // Nothing gets through meanwhile, on this connection or a new one: not even a write or a key.
+        rig.monitor.clear()
+        let other = rig.reconnected()
+        #expect(throws: DDCError.self) { try other.writeVCP(.brightness, 1) }
+        #expect(throws: DDCError.self) { try other.press(.up) }
+        #expect(throws: DDCError.self) { try other.readVCP(.brightness) }
+        #expect(rig.monitor.log.isEmpty)
+    }
+
+    @Test func oneAttemptAfterARestThenALongerRest() throws {
+        let rig = Rig(FakeMonitor.garbage)
+        for _ in 0..<3 { _ = try? rig.channel.readVCP(.brightness) }
+        rig.clock.advance(seconds: 31)
+        rig.monitor.clear()
+        #expect(throws: DDCError.noReply) { try rig.channel.readVCP(.brightness) }
+        #expect(rig.monitor.writes.count == 1)
+        #expect(rig.channel.restRemaining! > 55)
+    }
+
+    @Test func aWriteAfterARestNeedsAValidReplyFirst() throws {
+        let rig = Rig(FakeMonitor.garbage)
+        for _ in 0..<3 { _ = try? rig.channel.readVCP(.brightness) }
+        rig.channel.reconnect()
+        rig.monitor.clear()
+        #expect(throws: DDCError.noReply) { try rig.channel.press(.open) }
+        #expect(rig.monitor.writes == [DDCProtocol.getVCP(.brightness)])
+        rig.monitor.behave(FakeMonitor.healthy)
+        rig.channel.reconnect()
+        rig.monitor.clear()
+        try rig.channel.press(.open)
+        #expect(rig.monitor.writes == [DDCProtocol.getVCP(.brightness), DDCProtocol.setVCP(VCPCode(0xEB), 1)])
+        #expect(rig.channel.restRemaining == nil)
+    }
+
+    /// The PA32QCV leaves 0x82, 0x87 and 0x8A unanswered, next to each other.
+    @Test func nullMessagesAreNotFailures() async {
+        let rig = Rig(FakeMonitor.null)
+        let result = await rig.channel.readAll([VCPCode(0x82), VCPCode(0x87), VCPCode(0x8A), VCPCode(0x90)])
+        #expect(result.unanswered.count == 4)
+        #expect(rig.channel.restRemaining == nil)
+        // And they are not asked for again on this connection.
+        rig.monitor.clear()
+        _ = await rig.channel.readAll([VCPCode(0x82), VCPCode(0x87)])
+        #expect(rig.monitor.log.isEmpty)
+    }
+
+    @Test func restTableCoversEveryEvent() {
+        var health = DDCHealth.answering(failures: 2)
+        health.recordReply()
+        #expect(health == .answering(failures: 0))
+        for _ in 0..<3 { health.recordFailure(now: 0) }
+        #expect(health == .resting(until: DDCHealth.firstRest, strike: 1))
+        health.recordFailure(now: 5)
+        #expect(health == .resting(until: DDCHealth.firstRest, strike: 1))
+        let early = health.beginExchange(now: DDCHealth.firstRest - 1)
+        let due = health.beginExchange(now: DDCHealth.firstRest)
+        #expect(!early && due)
+        #expect(health == .trial(strike: 1))
+        health.reconnect()
+        #expect(health == .trial(strike: 1))
+        health.recordFailure(now: 0)
+        #expect(health == .resting(until: 2 * DDCHealth.firstRest, strike: 2))
+        for _ in 0..<40 { health.reconnect(); health.recordFailure(now: 0) }
+        guard case .resting(let until, _) = health else { Issue.record("not resting"); return }
+        #expect(until == DDCHealth.longestRest)
+        health.reconnect()
+        health.recordReply()
+        #expect(health == .answering(failures: 0))
+    }
+
+    @Test func aReplacedConnectionNeverTouchesTheBus() async {
+        let rig = Rig()
+        rig.channel.invalidate()
+        _ = await rig.channel.readAll([.brightness, .contrast])
+        rig.channel.enqueueWrite(.brightness, 3)
+        rig.channel.drain()
+        #expect(throws: DDCError.replaced) { try rig.channel.press(.up) }
+        #expect(rig.monitor.log.isEmpty)
+    }
+}
+
+@Suite struct BusValidation {
+    @Test func onlyWellFormedRequestsLeave() {
+        for frame in [DDCProtocol.getVCP(.brightness), DDCProtocol.setVCP(.brightness, 0xFFFF), DDCProtocol.capabilitiesRequest(offset: 4000)] {
+            #expect(DDCProtocol.isValidRequest(frame))
+            #expect(!DDCProtocol.isValidRequest(Array(frame.dropLast())))
+            #expect(!DDCProtocol.isValidRequest(frame + [0]))
+            for index in frame.indices {
+                var damaged = frame
+                damaged[index] ^= 0x04
+                #expect(!DDCProtocol.isValidRequest(damaged))
+            }
+        }
+        #expect(!DDCProtocol.isValidRequest([]))
+        #expect(!DDCProtocol.isValidRequest(DDCProtocol.frame([0x0C])))
+    }
+
+    @Test func malformedRepliesAreRejected() {
+        let good = FakeMonitor.reply([2, 0, 0x10, 0, 0, 100, 0, 50])
+        #expect(DDCProtocol.parseVCPReply(good, for: .brightness) == .value(.init(current: 50, maximum: 100)))
+        #expect(DDCProtocol.parseVCPReply(good, for: .contrast) == nil)
+        for payload: [UInt8] in [[2, 0, 0x10, 0, 0, 100, 0], [2, 0, 0x10, 0, 0, 100, 0, 50, 0], [2, 7, 0x10, 0, 0, 100, 0, 50], [3, 0, 0x10, 0, 0, 100, 0, 50]] {
+            #expect(DDCProtocol.parseVCPReply(FakeMonitor.reply(payload), for: .brightness) == nil)
+        }
+        for index in good.indices {
+            var damaged = good
+            damaged[index] ^= 0x20
+            #expect(DDCProtocol.parseVCPReply(damaged, for: .brightness) == nil)
+        }
+        for filler: UInt8 in [0x00, 0xFF] {
+            #expect(DDCProtocol.parseVCPReply(.init(repeating: filler, count: 11), for: VCPCode(filler)) == nil)
+        }
+        #expect(DDCProtocol.isNullMessage([0x6E, 0x80, 0xBE, 0, 0]))
+        #expect(!DDCProtocol.isNullMessage([0x6E, 0x80, 0x00]))
+        #expect(DDCProtocol.parseCapabilitiesFragment(FakeMonitor.reply([0xE3, 0, 0, 0x28, 0xC3]), expectedOffset: 0) == nil)
+    }
+
+    @Test func commandsAreNeverReadAndResetsNeedTheirExactValue() async {
+        let rig = Rig()
+        for raw: UInt8 in [0x04, 0x05, 0x08, 0x0F, 0xE9, 0xEB, 0xEC] {
+            #expect(throws: DDCError.notReadable(VCPCode(raw))) { try rig.channel.readVCP(VCPCode(raw)) }
+        }
+        #expect(throws: DDCError.refused(VCPCode(0xEB), 8)) { try rig.channel.writeVCP(VCPCode(0xEB), 8) }
+        #expect(throws: DDCError.refused(VCPCode(0xEC), 1)) { try rig.channel.writeVCP(VCPCode(0xEC), 1) }
+        #expect(throws: DDCError.refused(.restoreFactoryDefaults, 0)) { try rig.channel.writeVCP(.restoreFactoryDefaults, 0) }
+        let caps = Capabilities(parsing: "(vcp(04 08 10 EB EC FF))")
+        let dump = rig.channel.dump(identity: .init(vendor: 0x06b3, model: 1, serial: 1, name: "PA27USD"), capabilities: caps)
+        #expect(dump.values.map(\.code) == ["0x10", "0xFF"])
+        #expect(rig.monitor.writes.map { $0[2] } == [0x10, 0xFF])
+    }
+
+    @Test func commandLineWritesMustBeAdvertisedAndInRange() throws {
+        let rig = Rig()
+        let caps = Capabilities(parsing: "(vcp(08 10 14(05 06) EC(01 FF)))")
+        let edge = EDIDIdentity(vendor: 1, model: 1, serial: 1, name: "Other")
+        #expect(throws: DDCError.unsupported(.contrast)) { try rig.channel.writeChecked(.contrast, 1, identity: edge, capabilities: caps) }
+        #expect(throws: DDCError.refused(.brightness, 101)) { try rig.channel.writeChecked(.brightness, 101, identity: edge, capabilities: caps) }
+        #expect(throws: DDCError.refused(.colorPreset, 7)) { try rig.channel.writeChecked(.colorPreset, 7, identity: edge, capabilities: caps) }
+        #expect(throws: DDCError.refused(VCPCode(0xEC), 1)) { try rig.channel.writeChecked(VCPCode(0xEC), 1, identity: edge, capabilities: caps) }
+        #expect(!rig.monitor.writes.contains { $0[1] == 0x03 })
+        try rig.channel.writeChecked(.brightness, 100, identity: edge, capabilities: caps)
+        try rig.channel.writeChecked(.restoreColorDefaults, 1, identity: edge, capabilities: caps)
+        #expect(rig.monitor.writes.suffix(1) == [DDCProtocol.setVCP(.restoreColorDefaults, 1)])
+    }
+
+    @Test func capabilitiesMustBeCompleteAndUsable() throws {
+        #expect(try Rig().channel.capabilities().supports(.contrast))
+        #expect(throws: DDCError.noReply) { try Rig { FakeMonitor.reply([0xE3, $0[2], $0[3]]) }.channel.capabilities() }
+        // A monitor that never ends its string must not be read for ever.
+        let endless = Rig { FakeMonitor.reply([0xE3, $0[2], $0[3]] + [UInt8](repeating: 0x41, count: 32)) }
+        #expect(throws: DDCError.noReply) { try endless.channel.capabilities() }
+        #expect(endless.monitor.writes.count == 128)
+    }
+}
+
+@Suite struct HeldKeys {
+    /// Plays a sequence to its end, returning what was sent and the pauses between.
+    private func run(_ keys: inout OSDKeySequence, from first: OSDCommand?, limit: Int) -> (sent: [OSDCommand], waits: [Int]) {
+        var sent: [OSDCommand] = [], waits: [Int] = []
+        var next = first
+        while let command = next, sent.count < limit {
+            sent.append(command)
+            switch keys.sent(successfully: true) {
+            case .send(let queued): next = queued
+            case .wait(let pause): waits.append(pause); next = keys.repeatDue()
+            case .idle: next = nil
+            }
+        }
+        return (sent, waits)
+    }
+
+    @Test func holdingAnArrowRepeatsAndSpeedsUp() {
+        var keys = OSDKeySequence()
+        let (sent, waits) = run(&keys, from: keys.press(.up, held: true), limit: 20)
+        #expect(sent == .init(repeating: .up, count: 20))
+        #expect(waits.first == 350)
+        #expect(waits.last == 0)
+        #expect(waits == waits.sorted(by: >))
+    }
+
+    @Test func lettingGoLeavesNothingQueued() {
+        var keys = OSDKeySequence()
+        _ = keys.press(.down, held: true)
+        _ = keys.sent(successfully: true)
+        _ = keys.repeatDue()
+        keys.release(.down)
+        do { let next = keys.sent(successfully: true); #expect(next == .idle) }
+        do { let next = keys.repeatDue(); #expect(next == nil) }
+    }
+
+    @Test func menuCommandsDoNotRepeat() {
+        var keys = OSDKeySequence()
+        for command in [OSDCommand.open, .exit, .select, .back] {
+            #expect(run(&keys, from: keys.press(command, held: true), limit: 5).sent == [command])
+        }
+    }
+
+    @Test func tapsQueueUpToTheLimitInOrder() {
+        var keys = OSDKeySequence()
+        let first = keys.press(.up)
+        for command in [OSDCommand.down, .left, .right, .select, .back] {
+            let sentNow = keys.press(command)
+            #expect(sentNow == nil)
+        }
+        #expect(run(&keys, from: first, limit: 10).sent == [.up, .down, .left, .right])
+        let idle = keys.pressIfIdle(.up), busy = keys.pressIfIdle(.up)
+        #expect(idle == .up && busy == nil)
+    }
+
+    @Test func aFailureOrStopEndsTheHold() {
+        var keys = OSDKeySequence()
+        _ = keys.press(.up, held: true)
+        do { let next = keys.sent(successfully: false); #expect(next == .idle) }
+        do { let next = keys.repeatDue(); #expect(next == nil) }
+        _ = keys.press(.up, held: true)
+        keys.stop()
+        do { let next = keys.sent(successfully: true); #expect(next == .idle) }
+    }
+
+    @Test func aLostKeyUpCannotRepeatForEver() {
+        var keys = OSDKeySequence()
+        #expect(run(&keys, from: keys.press(.left, held: true), limit: 10_000).sent.count == OSDKeySequence.repeatLimit + 1)
+    }
+
+    /// Held keys still obey the bus: the fastest repeat is the gap after a key.
+    @Test func heldKeysKeepTheBusGap() throws {
+        let rig = Rig()
+        for _ in 0..<50 { try rig.channel.press(.up) }
+        #expect(rig.smallestGap >= 60)
+        #expect(rig.channel.osdQuietRemaining! > 14)
+    }
+}
