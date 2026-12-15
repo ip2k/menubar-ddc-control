@@ -97,3 +97,20 @@ Serena resolved symbols in this checkout. Rarefaction was rooted in the adjacent
 The PA27USD and PA32QCV support the ASUS OSD command family at VCP EB. The remote targets the selected EDID, and a successful transport write only confirms submission. The PA27USD answered firmware query FF with maximum 101 and current 48. The ASUS SDK interprets those words as scaler revision MCM101 and panel ID, respectively. The PA32QCV firmware encoding was not verified.
 
 Static analysis with REA and Hopper found that the MCM103 Windows package configures two update stages. The calibration controller enters a USB HID bootloader and receives B00160. The scaler enters a separate mode and receives MCM103 over a USB SCSI interface identified as GCREADER. The additional hub and power-delivery plug-ins in the archive are outside this release's active configuration. Normal-mode USB enumeration cannot establish access to either update interface. Firmware reporting only issues a Get VCP request. Snapshots contain DDC settings and exclude calibration tables and firmware. [ASUS package](https://dlcdnets.asus.com/pub/ASUS/LCD%20Monitors/PA27USD/ASUS_PA27USD_MCM103_OnekeyUpdate_Windows.zip?model=PA27USD) · [Related scaler transport verified on the XG27UCG under Linux](https://github.com/iCoRe12/xg27ucg-linux-updater/blob/main/FLASH-RESULT-2026-07-12.md)
+
+## 2026-12-14 · ProArt menus freezing
+
+The owner reported that the PA32QCV and PA27USD menus sometimes freeze, with visual glitches, until the monitor is power-cycled. No freeze was reproduced and no monitor was probed during this work. The findings come from the source, the DDC/CI 1.1 text, other implementations and static analysis of ASUS DisplayWidget Center 1.5.3.
+
+What release 0.4.1 did:
+
+- It sent the next request directly after a good reply. DDC/CI asks for 50 ms, and lets a display use one buffer for requests and replies.
+- It read replies with `IOAVServiceReadI2C` offset 0x51. ASUS's library passes 0 (VCPLibrary 0x8E9C and 0x9A7C). What a non-zero offset puts on the wire was not measured.
+- It read every setting twice on connecting, plus about 30 capabilities fragments, one second after each display change or wake.
+- **Read All DDC Values** sent Get requests for advertised command codes (04, 05, 08, 0F, EB, EC).
+- It retried three times per code, for every code, however long the monitor had been answering with garbage.
+- Its lock file was in the temporary directory, which macOS purges after some days. A process started later would lock another file.
+
+ASUS's library waits 50 ms after each write, reads 11 bytes (38 for capabilities), and holds one lock per process. Its CaliContrO dial plug-in repeats the Up and Down commands after 0.4 s at a configurable interval, so repeated single presses are normal for this firmware. The command list has no press-and-hold.
+
+Light Illusion users report the same symptom on a PA27USD with calibration software and no known cause: the menu and its power button freeze until the mains switch is used. Firmware may therefore be part of it.

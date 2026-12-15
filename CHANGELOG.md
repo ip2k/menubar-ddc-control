@@ -5,6 +5,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Hold an arrow key, or an arrow button in the OSD remote, to repeat it. It starts after a third of a second and
+  speeds up to about 15 steps a second. Letting go stops it at once.
+
+### Changed
+
+- All DDC/CI traffic is slower, checked and spaced, to avoid the conditions suspected of freezing the on-screen
+  menu of ASUS ProArt monitors. The cause of the freezes is not proven, so please report any that still happen.
+  - Every message keeps a minimum gap from the one before it, including across reconnects and between the app and
+    `ddc-control`. Previously a request could follow a reply immediately.
+  - Replies are read the way ASUS's own software reads them.
+  - Replies with the wrong length or result code are rejected, as are malformed or unknown outgoing messages.
+  - Reset, calibration and menu commands are never read, not even by **Read All DDC Values**.
+  - After three failed exchanges the app leaves the monitor alone for 30 seconds or more and says so.
+    It must then answer a read before anything is written to it.
+  - Bulk reads wait while the monitor's menu is in use. Nothing is sent while the displays sleep.
+  - Opening the menu bar popover reads only the settings it shows. A reconnect no longer reads the capabilities again.
+- `ddc-control set` accepts only advertised codes, and only values the monitor currently allows.
+- The OSD remote is available once the monitor has answered.
+- Bus traffic is in the system log, so a freeze can be investigated afterwards (see the README).
+
 ## [0.4.1] - 2026-12-11
 
 - GitHub and Homebrew distribute the same Developer ID–signed, Apple-notarized disk image. The app includes a signed CLI and a stapled notarization ticket for offline verification.

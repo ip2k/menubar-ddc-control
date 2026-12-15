@@ -58,6 +58,17 @@ Session scratch files are lost to temp cleanups; anything worth keeping goes in 
 - Known-good Edge state: `~/Library/Application Support/Menubar DDC Control/xeneon-edge-known-good-2026-09-25.json`;
   `ddc-control state restore <that file>` puts it back (it falls back to 0x08 for the gains).
 
+## DDC bus rules (2026-12-14, after ProArt OSD freezes)
+
+- `DDCBus` is the only code that may touch I2C. Never call the transport elsewhere or add sleeps in callers:
+  gaps belong to `DDCTiming`, and the state table for a monitor that stops answering is on `DDCHealth`.
+- Replies are read at offset 0, writes go to subaddress 0x51. ASUS's VCPLibrary does the same.
+- Never read command codes (`DDCChannel.notReadable`). Never retry a write.
+- OSD keys are single ticks; the firmware has no hold command (EB 8–11 are InputSelect, QuickFit, Shortcut 1 and 2).
+  `OSDKeySequence` repeats them one at a time.
+- The cause of the freezes is **not proven**. After one, save
+  `log show --last 1h --info --predicate 'subsystem == "com.ip2k.DDCKit"'` before anything else.
+
 ## Hardware facts (verified on the owner's Edge, 2026-09-25)
 
 The full, public reference is `docs/xeneon-edge-ddc.md`: keep it in step with anything newly
@@ -78,8 +89,8 @@ measured, and keep personal identifiers (USB serials, the owner's machine) out o
   (washed out, far too bright). **VCP `0x08` (restore colour defaults) brings back 151/127/139.**
   This happened once, on 2026-09-25, and was recovered with `ddc-control set 0x08 1`.
 - Two processes on the bus interleave transactions and read plausible but wrong values
-  (brightness "16"). `DDCChannel` now takes an `flock` on `$TMPDIR/DDCKit.lock` around
-  every transaction; keep it.
+  (brightness "16"). `FileBusArbiter` takes an `flock` on `ddc-bus.lock` in Application Support (not
+  `$TMPDIR`, which macOS purges) and stores each bus's next allowed time in it; keep both.
 - Presets (`0x14`): 01 sRGB, 02 Native, 04 5000 K, 05 6500 K, 06 7500 K, 08 9300 K, 0B User 1.
 - `0x60` input and `0xD6` power are advertised but deliberately not exposed: the input list
   is the scaler's generic one (VGA/DVI/…) and does not match the Edge's real ports.
