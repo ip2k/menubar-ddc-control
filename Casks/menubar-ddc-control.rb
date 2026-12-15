@@ -1,7 +1,7 @@
 # Updated automatically by .github/workflows/release.yml after each release.
 cask "menubar-ddc-control" do
-  version "0.4.1"
-  sha256 "bf6739cce4a562eeef6e5d835eb4531eaee9228a31ac3b6e5a95bd8807ff7226"
+  version "0.5.0"
+  sha256 "662119f8f2e7b4497e310ebe7970214a977ad032203a972e134ff707e9a68a57"
 
   url "https://github.com/ip2k/menubar-ddc-control/releases/download/v#{version}/Menubar-DDC-Control-#{version}.dmg"
   name "Menubar DDC Control"
