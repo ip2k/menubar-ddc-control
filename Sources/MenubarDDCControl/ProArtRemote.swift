@@ -72,9 +72,9 @@ final class ProArtRemote {
     }
 
     /// For the on-screen arrows, which repeat by themselves while the mouse button is down.
-    func sendIfIdle(_ command: OSDCommand) {
+    func sendRepeating(_ command: OSDCommand) {
         guard isReady else { return }
-        perform(keys.pressIfIdle(command))
+        perform(keys.pressRepeating(command))
     }
 
     private func release(_ command: OSDCommand) { keys.release(command) }
@@ -152,7 +152,7 @@ private struct ProArtPad: View {
     @Bindable var remote: ProArtRemote
 
     private func key(_ command: OSDCommand, _ symbol: String) -> some View {
-        Button { OSDKeySequence.canHold(command) ? remote.sendIfIdle(command) : remote.send(command) } label: {
+        Button { OSDKeySequence.canHold(command) ? remote.sendRepeating(command) : remote.send(command) } label: {
             Image(systemName: symbol).frame(width: 44, height: 32)
         }
         .buttonRepeatBehavior(OSDKeySequence.canHold(command) ? .enabled : .disabled)

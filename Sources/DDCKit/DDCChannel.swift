@@ -46,8 +46,8 @@ public final class DDCChannel: @unchecked Sendable {
 
     /// Seconds before a monitor that stopped answering is tried again, or nil.
     public var restRemaining: TimeInterval? { bus.restRemaining }
-    /// Seconds for which bulk reads should stay off the bus because the monitor's menu is in use.
-    public var osdQuietRemaining: TimeInterval? { bus.osdQuietRemaining }
+    /// Whether this monitor has given a sound reply since the app started, on any connection.
+    public var hasAnswered: Bool { bus.hasAnswered }
 
     private func onBus<T>(_ body: () throws -> T) throws -> T {
         try bus.exclusively {
@@ -91,7 +91,7 @@ public final class DDCChannel: @unchecked Sendable {
         let gap = max(bus.timing.settle(after: code), UInt64((settle ?? 0) * 1e9))
         try bus.send(DDCProtocol.setVCP(code, value), settle: gap)
         // A new mode can make other settings available.
-        if gap > bus.timing.afterWrite { lock.withLock { unanswered.removeAll() } }
+        if bus.timing.settle(after: code) > bus.timing.afterWrite { lock.withLock { unanswered.removeAll() } }
     }
 
     // MARK: Public API
@@ -101,37 +101,45 @@ public final class DDCChannel: @unchecked Sendable {
         return try queue.sync { try onBus { try readOnBus(code) } }
     }
 
-    /// For reading many codes: skips the ones this connection already failed to answer for.
-    func readInBulk(_ code: VCPCode) throws -> VCPReading {
-        if lock.withLock({ unanswered.contains(code) }) { throw DDCError.unsupported(code) }
-        do { return try readVCP(code) } catch {
-            switch error as? DDCError {
-            case .unsupported, .noReply: lock.withLock { _ = unanswered.insert(code) }
-            default: break
-            }
-            throw error
-        }
-    }
-
-    /// Codes in neither set were not asked for, because the read was cut short.
+    /// What a read of many settings found.
     public struct BulkReading: Sendable {
         public var values: [VCPCode: VCPReading] = [:]
         public var unanswered: Set<VCPCode> = []
+        /// False when the monitor stopped answering or was disconnected part-way. The codes that
+        /// were not reached are in neither set.
+        public var isComplete = true
     }
 
-    /// Reads `codes` in order. Gives way to the monitor's own menu, and stops as soon as the
-    /// monitor is being rested or the connection is replaced. Never writes.
-    public func readAll(_ codes: [VCPCode]) async -> BulkReading {
+    /// Reads `codes` in order, skipping commands and codes this connection has no answer for.
+    /// Waits while the monitor's own menu is in use. Never writes. Blocking.
+    public func readAll(_ codes: [VCPCode]) -> BulkReading {
         var result = BulkReading()
+        var noValue: Set<VCPCode> = []
+        // A display that is still waking up can answer every code with a null message, so codes are
+        // only written off when another one did have a value.
+        defer { if !result.values.isEmpty { lock.withLock { unanswered.formUnion(noValue) } } }
         for code in codes where Self.isReadable(code) {
-            while let quiet = osdQuietRemaining {
-                try? await Task.sleep(for: .seconds(quiet))
-                if Task.isCancelled { return result }
-            }
-            do { result.values[code] = try readInBulk(code) } catch DDCError.resting, DDCError.replaced { break } catch {
+            if lock.withLock({ unanswered.contains(code) }) {
                 result.unanswered.insert(code)
+                continue
+            }
+            bus.waitForOSD()
+            do {
+                result.values[code] = try readVCP(code)
+            } catch DDCError.resting, DDCError.replaced {
+                result.isComplete = false
+                return result
+            } catch {
+                result.unanswered.insert(code)
+                // A garbled reply may be a one-off; these two mean there is no value to be had.
+                switch error as? DDCError {
+                case .unsupported, .busy: noValue.insert(code)
+                default: break
+                }
             }
         }
+        // The last failure may be the one that started a rest.
+        if restRemaining != nil { result.isComplete = false }
         return result
     }
 
@@ -162,8 +170,8 @@ public final class DDCChannel: @unchecked Sendable {
 
     /// Presses one key of the monitor's on-screen menu and waits until the monitor has dealt with it.
     public func press(_ command: OSDCommand) throws {
-        // Long enough to look at a menu between presses; after Exit, only for it to disappear.
-        bus.noteOSD(activeFor: command == .exit ? 2 : 15)
+        // Bulk reads hold off between presses; after Exit, only until the menu has disappeared.
+        bus.noteOSD(activeFor: command == .exit ? 2 : 5)
         try queue.sync {
             try onBus { try bus.sendKey(DDCProtocol.setVCP(VCPCode(0xeb), command.rawValue)) }
         }

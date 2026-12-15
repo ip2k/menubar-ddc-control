@@ -8,7 +8,7 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - Hold an arrow key, or an arrow button in the OSD remote, to repeat it. It starts after a third of a second and
-  then goes as fast as the monitor confirms each step, about six a second at best. Letting go stops it at once.
+  then goes as fast as the monitor confirms each step, about six a second at best. Letting go stops it.
 
 ### Changed
 
@@ -28,6 +28,7 @@ All notable changes to this project are documented here. The format follows
     brightness was enough to read everything from every monitor.
   - Opening the menu bar popover reads only the settings it shows. A reconnect no longer reads the capabilities again.
 - `ddc-control set` accepts only advertised codes, and only values the monitor currently allows.
+- Backups and snapshots are saved only if every setting could be read. Reconnecting no longer interrupts a restore.
 - The OSD remote is available once the monitor has answered.
 - Bus traffic is in the system log, so a freeze can be investigated afterwards (see the README).
 

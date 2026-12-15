@@ -48,8 +48,9 @@ public struct OSDKeySequence: Sendable {
         return nil
     }
 
-    /// A press from a control that repeats by itself: ignored while another is on its way.
-    public mutating func pressIfIdle(_ command: OSDCommand) -> OSDCommand? { isSending ? nil : press(command) }
+    /// A press from a button that repeats by itself while held. One may wait, so that two quick
+    /// clicks both count; the rest are dropped, so at most one step follows the release.
+    public mutating func pressRepeating(_ command: OSDCommand) -> OSDCommand? { queued.isEmpty ? press(command) : nil }
 
     public mutating func sent(successfully: Bool) -> Next {
         isSending = false

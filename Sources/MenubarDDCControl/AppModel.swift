@@ -79,7 +79,7 @@ final class AppModel {
         needsReconnect = true
         rescanTask?.cancel()
         remote.invalidateConnection()
-        for model in displays { model.display.ddc?.invalidate() }
+        for model in displays { model.suspend() }
     }
 
     func scheduleRescan() {
@@ -111,6 +111,14 @@ final class AppModel {
     }
 
     func rescan(reconnecting key: String? = nil) {
+        // Replacing a connection would cut a restore or reset off half-way.
+        if displays.contains(where: { $0.isBusy && (key == nil || key == $0.id) }) {
+            if key == nil {
+                needsReconnect = true
+                scheduleRescan()
+            }
+            return
+        }
         remote.invalidateConnection()
         if key == nil {
             connections = DisplayDirectory.connections()
@@ -121,7 +129,8 @@ final class AppModel {
             let model: DisplayModel
             if let existing = displays.first(where: { $0.id == display.persistentKey }) {
                 if key == nil || key == existing.id { existing.replace(display: display) }
-                if key == existing.id { display.ddc?.reconnect() }
+                // Asked for, or a real change of connection: one careful attempt even if it was being rested.
+                if key == nil || key == existing.id { display.ddc?.reconnect() }
                 model = existing
             } else {
                 let software = load(SoftwareAdjustment.self, forKey: Keys.software(display.persistentKey)) ?? .identity

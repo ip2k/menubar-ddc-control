@@ -56,6 +56,7 @@ final class DisplayModel: Identifiable {
     @ObservationIgnored private var editedAt: [VCPCode: Date] = [:]
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var refreshCoversEverything = false
+    @ObservationIgnored private var probeRetries = 0
     @ObservationIgnored private var rereadTask: Task<Void, Never>?
     @ObservationIgnored private var verifyTasks: [VCPCode: Task<Void, Never>] = [:]
 
@@ -85,6 +86,7 @@ final class DisplayModel: Identifiable {
         lastDump = nil
         info.removeAll()
         link = .probing
+        probeRetries = 0
         display = newDisplay
         configureChannel()
     }
@@ -118,7 +120,7 @@ final class DisplayModel: Identifiable {
             let fresh = known == nil ? try? ddc.capabilities() : nil
             do {
                 return (known ?? fresh, try ddc.readVCP(.brightness), true)
-            } catch DDCError.unsupported {
+            } catch DDCError.unsupported, DDCError.busy {
                 return (known ?? fresh, nil, true)
             } catch {
                 return (known ?? fresh, nil, fresh != nil)
@@ -128,11 +130,18 @@ final class DisplayModel: Identifiable {
         capabilities = caps
         guard answers else {
             stopUsingHardware()
+            retryProbe()
             return
         }
         if let brightness { readings[.brightness] = brightness }
         // Read-only, and before `link` becomes `.hardware`, so nothing can have been written yet.
         guard await readSettings(settingCodes, from: ddc) else { return }
+        guard !readings.isEmpty else {
+            stopUsingHardware()
+            retryProbe()
+            return
+        }
+        probeRetries = 0
         if launchState == nil {
             let restorable = proArt?.settings ?? DisplayState.restorableCodes
             let state = DisplayState(values: Dictionary(uniqueKeysWithValues: restorable.compactMap { code in
@@ -147,16 +156,36 @@ final class DisplayModel: Identifiable {
         message = nil
         var infoCodes = Self.infoCodes.filter { caps?.supports($0) ?? true }
         if let firmware = proArt?.firmwareCode, caps?.supports(firmware) ?? true { infoCodes.append(firmware) }
-        let facts = await Task.detached { [infoCodes] in await ddc.readAll(infoCodes) }.value
+        let facts = await Task.detached { [infoCodes] in ddc.readAll(infoCodes) }.value
         if display.ddc === ddc { info = facts.values }
     }
 
     /// The monitor is being rested after invalid replies, or never answered.
     func stopUsingHardware() {
         link = .softwareOnly
-        if display.ddc?.restRemaining != nil {
+        // A connection that never carried DDC/CI is not a frozen monitor.
+        if let ddc = display.ddc, ddc.restRemaining != nil, ddc.hasAnswered {
             message = .problem("\(name) stopped giving valid replies, so nothing more is being sent to it. If its menu is frozen, switch the monitor off and on at its power switch, then click Refresh.")
         }
+    }
+
+    /// A monitor that answered before may just be slow to wake: ask again a few times, ever less often.
+    private func retryProbe() {
+        guard let ddc = display.ddc, ddc.hasAnswered, ddc.restRemaining == nil, probeRetries < 3 else { return }
+        probeRetries += 1
+        let delay = 5 << (probeRetries - 1)
+        Task {
+            try? await Task.sleep(for: .seconds(delay))
+            if display.ddc === ddc, link == .softwareOnly { await probe() }
+        }
+    }
+
+    /// The displays are going to sleep: close the connection until the rescan after waking.
+    /// One that is being restored is left to finish, as half a restore is worse.
+    func suspend() {
+        guard !isBusy else { return }
+        display.ddc?.invalidate()
+        if link == .hardware { link = .probing }
     }
 
     private var settingCodes: [VCPCode] {
@@ -189,8 +218,9 @@ final class DisplayModel: Identifiable {
 
     /// Returns false when the monitor stopped answering or the connection was replaced.
     private func readSettings(_ codes: [VCPCode], from ddc: DDCChannel) async -> Bool {
-        let fresh = await Task.detached { await ddc.readAll(codes) }.value
+        let fresh = await Task.detached { ddc.readAll(codes) }.value
         guard display.ddc === ddc else { return false }
+        guard fresh.isComplete || ddc.restRemaining != nil else { return false }
         let cutoff = Date.now.addingTimeInterval(-1.5)
         for code in fresh.unanswered where (editedAt[code] ?? .distantPast) < cutoff { readings[code] = nil }
         for (code, reading) in fresh.values where (editedAt[code] ?? .distantPast) < cutoff { readings[code] = reading }
@@ -411,8 +441,8 @@ final class DisplayModel: Identifiable {
         guard link == .hardware, let ddc = display.ddc else { return }
         let caps = capabilities
         runExclusive {
-            _ = await Task.detached { ddc.resetToFactoryDefaults(capabilities: caps) }.value
-            self.message = .info("Factory reset requested. Restore Previous Values can reapply settings captured at launch.")
+            let sent = await Task.detached { (try? ddc.resetToFactoryDefaults(capabilities: caps)) != nil }.value
+            self.message = !sent ? .problem("The monitor didn't accept the factory reset.") : .info("Factory reset requested. Restore Previous Values can reapply settings captured at launch.")
         }
     }
 
@@ -433,8 +463,13 @@ final class DisplayModel: Identifiable {
         guard link == .hardware, let ddc = display.ddc else { return }
         let identity = display.identity, caps = capabilities
         runExclusive {
-            let dump = await Task.detached { ddc.dump(identity: identity, capabilities: caps) }.value
+            let dump = await Task.detached { try? ddc.dump(identity: identity, capabilities: caps) }.value
             guard self.display.ddc === ddc else { return }
+            guard let dump else {
+                self.lastDump = nil
+                self.message = .problem("The monitor stopped answering before every value was read. Nothing was kept.")
+                return
+            }
             self.lastDump = dump.values.isEmpty ? nil : dump
             self.message = dump.values.isEmpty ? .problem("No valid settings replies.")
                 : .info("Read \(dump.values.count) values. \(dump.unanswered.count) unanswered.")
@@ -473,9 +508,9 @@ final class DisplayModel: Identifiable {
     func captureProArtSnapshot(named name: String, profile: ProArtProfile) {
         guard canWrite, let ddc = display.ddc else { return }
         runExclusive {
-            let state = await Task.detached { ddc.captureState(profile: profile) }.value
-            guard self.display.ddc === ddc, !state.values.isEmpty else {
-                self.message = .problem("No verified monitor settings to save.")
+            let state = await Task.detached { try? ddc.captureState(profile: profile) }.value
+            guard self.display.ddc === ddc, let state, !state.values.isEmpty else {
+                self.message = .problem("Couldn't read all the monitor settings, so no snapshot was saved.")
                 return
             }
             var snapshot = self.snapshot(named: name)

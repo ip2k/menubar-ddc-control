@@ -119,7 +119,7 @@ do {
         let caps = try? ddc.capabilities()
         let profile = ProArtProfile(identity: display.identity, capabilities: caps)
         if profile != nil && caps?.vcp.isEmpty != false { fail("No valid ProArt capabilities reply; backup unavailable.") }
-        let dump = ddc.dump(identity: display.identity, capabilities: caps)
+        let dump = try ddc.dump(identity: display.identity, capabilities: caps)
         guard !dump.values.isEmpty else { fail("No verified readings to back up.") }
         let data = try DDCDump.encoder.encode(dump)
         if arguments.count == 2 {
@@ -148,10 +148,10 @@ do {
         let profile = ProArtProfile(identity: display.identity, capabilities: caps)
         switch (arguments[1], arguments.count) {
         case ("show", 2):
-            let state = ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
+            let state = try ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
             for code in state.values.keys.sorted() { print("\(VCPCode(code)) \(state.values[code]!)") }
         case ("save", 3):
-            var state = ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
+            var state = try ddc.captureState(profile: profile) { caps?.supports($0) ?? true }
             guard !state.values.isEmpty else { fail("No verified readings to back up.") }
             state.displayKey = display.persistentKey
             let encoder = JSONEncoder()

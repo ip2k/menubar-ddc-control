@@ -42,13 +42,12 @@ public struct RestoreReport: Sendable, Equatable {
 }
 
 extension DDCChannel {
-    /// Reads every restorable setting the monitor answers for. Never writes.
-    public func captureState(profile: ProArtProfile? = nil, supported: (VCPCode) -> Bool = { _ in true }) -> DisplayState {
-        var values: [UInt8: Int] = [:]
-        for code in profile?.settings ?? DisplayState.restorableCodes where supported(code) {
-            if let reading = try? readInBulk(code) { values[code.rawValue] = reading.current }
-        }
-        return DisplayState(values: values)
+    /// Reads every restorable setting the monitor answers for. Never writes. Throws rather than
+    /// return part of the settings as if they were all.
+    public func captureState(profile: ProArtProfile? = nil, supported: (VCPCode) -> Bool = { _ in true }) throws -> DisplayState {
+        let reading = readAll((profile?.settings ?? DisplayState.restorableCodes).filter(supported))
+        guard reading.isComplete else { throw DDCError.incomplete }
+        return DisplayState(values: Dictionary(uniqueKeysWithValues: reading.values.map { ($0.key.rawValue, $0.value.current) }))
     }
 
     private func current(_ code: VCPCode) -> Int? { try? readVCP(code).current }
@@ -95,7 +94,8 @@ extension DDCChannel {
             if let value = state[code] { _ = writeVerified(code, value) }
         }
 
-        let final = captureState { state[$0] != nil }
+        let final = DisplayState(values: Dictionary(uniqueKeysWithValues: DisplayState.restorableCodes
+            .filter { state[$0] != nil }.compactMap { code in current(code).map { (code.rawValue, $0) } }))
         report.final = final
         for code in state.values.keys.sorted().map({ VCPCode($0) }) where final[code] != state[code] {
             if code == .colorTemperatureRequest, userPreset { continue }
@@ -105,18 +105,20 @@ extension DDCChannel {
     }
 
     /// MCCS factory reset (0x04) followed by restore colour defaults (0x08), which on the Xeneon
-    /// Edge is what brings back its factory-calibrated gains. Returns the settings afterwards.
+    /// Edge is what brings back its factory-calibrated gains. Throws if a command failed, but
+    /// always tries both: the first may have worked all the same, and the second puts the gains right.
     /// Blocking; call off the main thread.
-    public func resetToFactoryDefaults(capabilities: Capabilities?) -> DisplayState {
+    public func resetToFactoryDefaults(capabilities: Capabilities?) throws {
         let advertises = { (code: VCPCode) in capabilities?.supports(code) ?? true }
+        var failure: Error?
         if advertises(.restoreFactoryDefaults) {
-            _ = try? writeVCP(.restoreFactoryDefaults, 1)
+            do { try writeVCP(.restoreFactoryDefaults, 1) } catch { failure = error }
             Thread.sleep(forTimeInterval: 3)
         }
         if advertises(.restoreColorDefaults) {
-            _ = try? writeVCP(.restoreColorDefaults, 1)
+            do { try writeVCP(.restoreColorDefaults, 1) } catch { failure = failure ?? error }
             Thread.sleep(forTimeInterval: 2.5)
         }
-        return captureState { capabilities?.supports($0) ?? true }
+        if let failure { throw failure }
     }
 }

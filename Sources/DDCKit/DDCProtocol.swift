@@ -45,6 +45,10 @@ public enum DDCError: Error, Equatable, CustomStringConvertible {
     case transport(Int32)
     case noReply
     case unsupported(VCPCode)
+    /// A null message: the monitor is there but has no answer, now or for this code.
+    case busy
+    /// A read of many settings was cut short, so the result must not be kept as a backup.
+    case incomplete
     /// The monitor stopped giving valid replies, so nothing is sent for a while.
     case resting(seconds: Int)
     /// The connection this channel belonged to has been replaced.
@@ -60,6 +64,8 @@ public enum DDCError: Error, Equatable, CustomStringConvertible {
         case .transport(let rc): String(format: "I2C transfer failed (IOReturn 0x%08X)", UInt32(bitPattern: rc))
         case .noReply: "The display did not answer"
         case .unsupported(let code): "The display does not support VCP \(code)"
+        case .busy: "The display answered, but not with a value"
+        case .incomplete: "The display stopped answering before every setting was read"
         case .resting(let seconds): "The display stopped giving valid replies; trying again in \(seconds) s. If its menu is frozen, switch it off and on"
         case .replaced: "The display was reconnected"
         case .notReadable(let code): "VCP \(code) is a command and has no value to read"

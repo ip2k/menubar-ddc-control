@@ -140,6 +140,8 @@ struct DDCTiming: Sendable {
 ///                                  or at once if it only echoes requests
 ///     resting         —            —  (nothing is sent)       trial       trial
 ///     trial           answering(0) resting, twice as long     —           trial
+///
+/// A null message resets the count in `answering` and changes nothing in the other states.
 enum DDCHealth: Equatable, Sendable {
     case answering(failures: Int)
     case resting(until: UInt64, strike: Int)
@@ -157,6 +159,9 @@ enum DDCHealth: Equatable, Sendable {
     }
 
     mutating func recordReply() { self = .answering(failures: 0) }
+
+    /// A null message shows the display is there, but does not end a trial: that takes a real answer.
+    mutating func recordNull() { if case .answering = self { self = .answering(failures: 0) } }
 
     mutating func recordFailure(now: UInt64, isStuck: Bool = false) {
         switch self {
@@ -194,6 +199,7 @@ final class DDCBus: @unchecked Sendable {
         private var health = DDCHealth.answering(failures: 0)
         private var osdActiveUntil: UInt64 = 0
         private var repliedAt: UInt64 = 0
+        private var answered = false
 
         func withHealth<T>(_ body: (inout DDCHealth) -> T) -> T { lock.withLock { body(&health) } }
         var osdUntil: UInt64 {
@@ -203,8 +209,9 @@ final class DDCBus: @unchecked Sendable {
 
         var lastReply: UInt64 {
             get { lock.withLock { repliedAt } }
-            set { lock.withLock { repliedAt = newValue } }
+            set { lock.withLock { repliedAt = newValue; if newValue > 0 { answered = true } } }
         }
+        var hasAnswered: Bool { lock.withLock { answered } }
 
         private static let registryLock = NSLock()
         nonisolated(unsafe) private static var registry: [String: Memory] = [:]
@@ -247,6 +254,11 @@ final class DDCBus: @unchecked Sendable {
         return until > now ? Double(until - now) / 1e9 : nil
     }
 
+    func waitForOSD() { while let wait = osdQuietRemaining { clock.sleep(nanoseconds: UInt64(wait * 1e9) + 1) } }
+
+    /// Whether this display has ever given a sound reply. Some connections never carry DDC/CI.
+    var hasAnswered: Bool { memory.hasAnswered }
+
     func noteOSD(activeFor seconds: UInt64) { memory.osdUntil = clock.now() + seconds * 1_000_000_000 }
 
     // MARK: Exclusive use
@@ -282,7 +294,8 @@ final class DDCBus: @unchecked Sendable {
         while case let wait = remainingWait(), wait > 0 { clock.sleep(nanoseconds: wait) }
     }
 
-    private func quiet(for gap: UInt64) { arbiter.setReadyAt(key, clock.now() + gap) }
+    /// Never shortens a pause already in force.
+    private func quiet(for gap: UInt64) { arbiter.setReadyAt(key, clock.now() + max(gap, remainingWait())) }
 
     // MARK: Messages (call inside `exclusively`)
 
@@ -301,6 +314,8 @@ final class DDCBus: @unchecked Sendable {
     func sendKey(_ frame: [UInt8]) throws {
         let now = clock.now(), last = memory.lastReply
         if last == 0 || now - min(last, now) > 10_000 * DDCTiming.millisecond { try confirmAnswering() }
+        // Until the display answers, this key counts as not dealt with, and the next one must ask first.
+        memory.lastReply = 0
         try send(frame, settle: timing.afterOSDKey)
         try confirmAnswering()
     }
@@ -345,7 +360,8 @@ final class DDCBus: @unchecked Sendable {
                     return parsed
                 }
                 if DDCProtocol.isNullMessage(reply) { answeredNull = true }
-                isStuck = DDCProtocol.echoesRequest(reply)
+                // Retried, as a display busy drawing may catch up, but remembered if none of the attempts works.
+                if DDCProtocol.echoesRequest(reply) { isStuck = true }
                 lastError = .noReply
                 fail(frame, DDCLog.hex(reply), attempt: attempt)
             } catch let error as DDCError {
@@ -353,9 +369,9 @@ final class DDCBus: @unchecked Sendable {
                 fail(frame, "\(error)", attempt: attempt)
             }
         }
-        // A null message is the display saying "nothing to report": it is alive.
         let now = clock.now()
-        memory.withHealth { if answeredNull { $0.recordReply() } else { $0.recordFailure(now: now, isStuck: isStuck) } }
+        if answeredNull && !isStuck { lastError = .busy }
+        memory.withHealth { if lastError == .busy { $0.recordNull() } else { $0.recordFailure(now: now, isStuck: isStuck) } }
         if case .resting = health {
             DDCLog.logger.error("\(self.key, privacy: .private(mask: .hash)) stopped giving valid replies; leaving it alone")
         }

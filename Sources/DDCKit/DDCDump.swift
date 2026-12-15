@@ -63,17 +63,20 @@ public struct DDCDump: Codable, Equatable, Sendable {
 
 extension DDCChannel {
     /// Reads every code the capabilities string advertises. Never writes. Blocking.
-    public func dump(identity: EDIDIdentity, capabilities: Capabilities?) -> DDCDump {
+    /// Throws if the monitor stopped answering part-way.
+    public func dump(identity: EDIDIdentity, capabilities: Capabilities?) throws -> DDCDump {
         let profile = ProArtProfile(identity: identity, capabilities: capabilities)
         let restorable = Set(profile?.settings ?? DisplayState.restorableCodes)
         let codes = capabilities.map { Array($0.vcp.keys).sorted() } ?? DisplayState.restorableCodes
         var values: [DDCDump.Value] = []
         var unanswered: [String] = []
-        for code in codes where Self.isReadable(code) {
-            if let reading = try? readInBulk(code) {
-                values.append(.init(code: code.description, name: profile?.name(code) ?? VCPNames.featureName(code), current: reading.current,
-                                    maximum: reading.maximum, restorable: restorable.contains(code)))
-            } else {
+        let reading = readAll(codes)
+        guard reading.isComplete else { throw DDCError.incomplete }
+        for code in codes {
+            if let value = reading.values[code] {
+                values.append(.init(code: code.description, name: profile?.name(code) ?? VCPNames.featureName(code), current: value.current,
+                                    maximum: value.maximum, restorable: restorable.contains(code)))
+            } else if reading.unanswered.contains(code) {
                 unanswered.append(code.description)
             }
         }
